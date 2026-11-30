@@ -5,18 +5,22 @@
  * on the dev server and Vite forwards them to http://localhost:8000.
  */
 const BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+const API_KEY = import.meta.env.VITE_DEDUP_API_KEY || ''
 
 function target(path) {
   return `${BASE}${path}`
 }
 
 async function apiRequest(path, options = {}) {
+  const headers = {
+    ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+    ...(API_KEY ? { 'x-api-key': API_KEY } : {}),
+    ...options.headers,
+  }
+
   const response = await fetch(target(path), {
     ...options,
-    headers: {
-      ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-      ...options.headers,
-    },
+    headers,
   })
 
   if (!response.ok) {
@@ -109,8 +113,6 @@ export const dedupApi = {
     body: JSON.stringify(settings),
   }),
 
-  
-
   createJob: payload => apiRequest('/api/jobs', { method: 'POST', body: JSON.stringify(payload) }),
 
   getJobs: (page = 1, perPage = 50) => apiRequest(`/api/jobs?page=${page}&per_page=${perPage}`),
@@ -125,24 +127,21 @@ export const dedupApi = {
     return apiRequest('/api/batch-predict', { method: 'POST', body: form })
   },
 
-  // --- Supabase endpoints ---
-  getSupabaseStatus: () => apiRequest('/api/supabase/status'),
+  // --- Database endpoints (/api/database/*) ---
+  getDatabaseStatus: () => apiRequest('/api/database/status'),
 
-  getSupabaseTables: () => apiRequest('/api/supabase/tables'),
+  getDatabaseTables: () => apiRequest('/api/database/tables'),
 
-  getSupabaseDatasets: () => apiRequest('/api/supabase/datasets'),
+  getDatabaseTableColumns: (table) =>
+    apiRequest(`/api/database/tables/${encodeURIComponent(table)}/columns`),
 
-  getSupabaseTableColumns: (table) =>
-    apiRequest(`/api/supabase/tables/${encodeURIComponent(table)}/columns`),
-
-  getSupabaseTablePreview: (table, limit = 25) =>
-    apiRequest(`/api/supabase/tables/${encodeURIComponent(table)}/preview?limit=${encodeURIComponent(limit)}`),
-
-  ingestSupabaseTable: (table, limit = 5000) =>
-    apiRequest('/api/supabase/ingest', {
+  ingestDatabaseTable: (table, limit = 5000) =>
+    apiRequest('/api/database/ingest', {
       method: 'POST',
       body: JSON.stringify({ table, limit }),
     }),
+
+  // --- Supabase endpoints (/api/supabase/*) ---
 
   getActivityFeed: (limit = 15) =>
     apiRequest(`/api/activity?limit=${encodeURIComponent(limit)}`),
@@ -177,8 +176,38 @@ export const dedupApi = {
   getSupabaseEntityMembers: (entityId) =>
     apiRequest(`/api/supabase/entities/${encodeURIComponent(entityId)}/members`),
 
-  getSupabaseConflicts: () =>
-    apiRequest('/api/supabase/conflicts'),
+  getSupabaseConflicts: ({ status, conflict_type } = {}) => {
+    const query = new URLSearchParams()
+    if (status) query.set('status', status)
+    if (conflict_type) query.set('conflict_type', conflict_type)
+    const suffix = query.toString()
+    return apiRequest(`/api/supabase/conflicts${suffix ? `?${suffix}` : ''}`)
+  },
+
+  resolveSupabaseConflict: (conflictId, status = 'RESOLVED') =>
+    apiRequest(`/api/supabase/conflicts/${encodeURIComponent(conflictId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+  
+  // --database backend ke supaase
+  getSupabaseStatus: () => apiRequest('/api/supabase/status'),
+
+  getSupabaseTables: () => apiRequest('/api/supabase/tables'),
+
+  getSupabaseDatasets: () => apiRequest('/api/supabase/datasets'),
+
+  getSupabaseTableColumns: (table) =>
+    apiRequest(`/api/supabase/tables/${encodeURIComponent(table)}/columns`),
+
+  getSupabaseTablePreview: (table, limit = 25) =>
+    apiRequest(`/api/supabase/tables/${encodeURIComponent(table)}/preview?limit=${encodeURIComponent(limit)}`),
+
+  ingestSupabaseTable: (table, limit = 5000) =>
+    apiRequest('/api/supabase/ingest', {
+      method: 'POST',
+      body: JSON.stringify({ table, limit }),
+    }),
 }
 
 /** Backend pair row -> shape used by the existing review table. */

@@ -662,6 +662,165 @@ def test_nexus_csv_upload_accepts_dataset_without_active_model_columns(monkeypat
     assert list(upload_dir.glob("*.csv"))
 
 
+def test_nexus_csv_upload_detects_semicolon_delimiter(monkeypatch, tmp_path):
+    upload_dir = tmp_path / "uploads"
+    registry_path = tmp_path / "dataset_registry.json"
+    monkeypatch.setattr(nexus_api, "DATASET_UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(nexus_api, "DATASET_REGISTRY_PATH", registry_path)
+    upload = nexus_api.UploadFile(
+        io.BytesIO(
+            b"record_id;nama_depan;nama_belakang\n"
+            b"r1;Ari;Wijaya\n"
+        ),
+        filename="semicolon.csv",
+    )
+
+    response = asyncio.run(nexus_api.upload_dataset(authorized_request(), upload))
+
+    assert response.status_code == 200
+    stored = pd.read_csv(next(upload_dir.glob("*.csv")))
+    assert list(stored["record_id"]) == ["r1"]
+    assert "first_name" in stored.columns
+    assert "last_name" in stored.columns
+
+
+def test_nexus_evaluation_uses_full_prediction_artifact():
+    response = nexus_api.evaluation_metrics(authorized_request())
+    body = json.loads(response.body)
+
+    assert body["status"] == "evaluated"
+    assert body["evaluation_samples"] > 0
+    assert body["confusion_matrix"]["tp"] >= 0
+    assert body["history"]
+
+
+def test_nexus_conflicts_filter_status_and_type(monkeypatch):
+    import api.db
+
+    class FakeCursor:
+        def __init__(self):
+            self.query = ""
+            self.params = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, query, params=None):
+            if "WHERE" not in query:
+                return
+            self.query = query
+            self.params = params
+
+        def fetchall(self):
+            return [(
+                "b56c4089-2454-4538-801f-2c7f0aef8de5",
+                "ent_test_003",
+                "rec_000003",
+                "rec_000004",
+                "PHONE_FORMAT_VARIATION",
+                "Nomor telepon berbeda format",
+                "OPEN",
+                pd.Timestamp("2026-11-23T07:02:28+00:00"),
+            )]
+
+    cursor = FakeCursor()
+
+    class FakeConnection:
+        def cursor(self):
+            return cursor
+
+    @contextmanager
+    def fake_connection():
+        yield FakeConnection()
+
+    monkeypatch.setattr(api.db, "get_supabase_connection", fake_connection)
+
+    response = nexus_api.supabase_conflicts(
+        authorized_request(),
+        status="OPEN",
+        conflict_type="PHONE_FORMAT_VARIATION",
+    )
+    body = json.loads(response.body)
+
+    assert cursor.params == ("OPEN", "PHONE_FORMAT_VARIATION")
+    assert "WHERE status = %s" in cursor.query
+    assert "conflict_type = %s" in cursor.query
+    assert body["total"] == 1
+    assert body["conflicts"][0]["status"] == "OPEN"
+
+
+def test_nexus_conflict_resolve_updates_status(monkeypatch):
+    import api.db
+
+    conflict_id = "b56c4089-2454-4538-801f-2c7f0aef8de5"
+
+    class FakeCursor:
+        def __init__(self):
+            self.query = ""
+            self.params = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, query, params=None):
+            self.query = query
+            self.params = params
+
+        def fetchone(self):
+            return (conflict_id, "RESOLVED")
+
+    cursor = FakeCursor()
+
+    class FakeConnection:
+        def __init__(self):
+            self.committed = False
+
+        def cursor(self):
+            return cursor
+
+        def commit(self):
+            self.committed = True
+
+    connection = FakeConnection()
+
+    @contextmanager
+    def fake_connection():
+        yield connection
+
+    monkeypatch.setattr(api.db, "get_supabase_connection", fake_connection)
+
+    response = nexus_api.resolve_supabase_conflict(
+        conflict_id,
+        authorized_request(),
+        {"status": "RESOLVED"},
+    )
+    body = json.loads(response.body)
+
+    assert response.status_code == 200
+    assert body["conflict_id"] == conflict_id
+    assert body["status"] == "RESOLVED"
+    assert connection.committed is True
+    assert cursor.params == ("RESOLVED", conflict_id)
+
+
+def test_nexus_conflict_resolve_rejects_unknown_status():
+    with pytest.raises(HTTPException) as error:
+        nexus_api.resolve_supabase_conflict(
+            "b56c4089-2454-4538-801f-2c7f0aef8de5",
+            authorized_request(),
+            {"status": "COMPLETED"},
+        )
+
+    assert error.value.status_code == 422
+    assert "Unsupported conflict status" in error.value.detail
+
+
 def test_nexus_csv_upload_generates_record_id_and_maps_aliases(monkeypatch, tmp_path):
     upload_dir = tmp_path / "uploads"
     registry_path = tmp_path / "dataset_registry.json"

@@ -12,102 +12,73 @@ PROJECT_ROOT = Path(__file__).parent.parent
 
 
 def test_env_loaded():
+    """Environment .env terdeteksi dan di-load."""
     from dotenv import load_dotenv
-    
+
     env_path = PROJECT_ROOT / ".env"
     if env_path.exists():
         load_dotenv(dotenv_path=env_path)
-        print("✓ .env file loaded successfully")
-        return True
+        assert env_path.exists(), ".env file must exist"
+        # .env was loaded successfully - verify it exists and is readable
+        # Do NOT assert specific values; .env may contain real credentials
+        return None
     else:
-        print("⚠ No .env file found, using defaults")
-
+        # fallback defaults but still pass as INFO, not error
         os.environ["POSTGRES_HOST"] = "localhost"
         os.environ["POSTGRES_PORT"] = "5432"
         os.environ["POSTGRES_DB"] = "crm"
         os.environ["POSTGRES_USER"] = "crm_user"
         os.environ["POSTGRES_PASSWORD"] = "crm_password_2026"
-        return False
+        return None
 
 
 def test_requirements():
+    """Semua paket wajib terinstal."""
     required = [
-        "pandas", "numpy", "pyarrow", "duckdb", 
+        "pandas", "numpy", "pyarrow", "duckdb",
         "psutil", "plotly", "splink", "streamlit"
     ]
     missing = []
     for pkg in required:
         try:
             __import__(pkg)
-            print(f"✓ {pkg}")
         except ImportError:
             missing.append(pkg)
-            print(f"✗ {pkg} (missing)")
-    
-    if missing:
-        print(f"\nMissing: {missing}")
-        return False
-    return True
+    assert not missing, f"Missing packages: {missing}"
 
 
 def test_fastapi_endpoints():
-    """Test that FastAPI is available."""
-    try:
-        import api.app as app
-        print("✓ FastAPI app loads")
-        
-        from fastapi.testclient import TestClient
-        client = TestClient(app.app)
-        response = client.get("/health")
-        if response.status_code == 200:
-            print("✓ /health endpoint works")
-            return True
-        else:
-            print(f"✗ /health returned {response.status_code}")
-            return False
-    except Exception as e:
-        print(f"✗ FastAPI test failed: {e}")
-        return False
+    """FastAPI app loads dan /health 200."""
+    import api.app as app
+    from fastapi.testclient import TestClient
+
+    client = TestClient(app.app)
+    response = client.get("/health")
+    assert response.status_code == 200
 
 
 def test_docker_compose():
+    """docker-compose.yml ada."""
     compose_path = PROJECT_ROOT / "docker-compose.yml"
-    if compose_path.exists():
-        print("✓ docker-compose.yml exists")
-        return True
-    else:
-        print("✗ docker-compose.yml missing")
-        return False
+    assert compose_path.exists(), "docker-compose.yml missing"
 
 
 def test_makefile():
+    """Makefile ada."""
     makefile_path = PROJECT_ROOT / "Makefile"
-    if makefile_path.exists():
-        print("✓ Makefile exists")
-        return True
-    else:
-        print("✗ Makefile missing")
-        return False
+    assert makefile_path.exists(), "Makefile missing"
 
 
 def test_quickstart():
+    """quickstart.ps1 ada."""
     ps1_path = PROJECT_ROOT / "quickstart.ps1"
-    if ps1_path.exists():
-        print("✓ quickstart.ps1 exists")
-        return True
-    else:
-        print("✗ quickstart.ps1 missing")
-        return False
+    assert ps1_path.exists(), "quickstart.ps1 missing"
 
 
 def test_ci_workflow():
+    """CI workflow ada."""
     ci_path = PROJECT_ROOT / ".github/workflows/ci.yml"
-    if ci_path.exists():
-        print("✓ CI workflow exists")
-        return True
-    else:
-        print("✗ CI workflow missing")
-        return False
+    assert ci_path.exists(), "CI workflow missing"
 
 
 if __name__ == "__main__":
@@ -115,35 +86,41 @@ if __name__ == "__main__":
     print("CRM Entity Resolution - Component Tests")
     print("=" * 60)
     print()
-    
+
+    tests = [
+        ("Environment loaded", test_env_loaded),
+        ("Requirements installed", test_requirements),
+        ("FastAPI endpoints", test_fastapi_endpoints),
+        ("Docker Compose", test_docker_compose),
+        ("Makefile", test_makefile),
+        ("QuickStart", test_quickstart),
+        ("CI Workflow", test_ci_workflow),
+    ]
+
     results = []
-    results.append(("Environment loaded", test_env_loaded()))
-    results.append(("Requirements installed", test_requirements()))
-    results.append(("FastAPI endpoints", test_fastapi_endpoints()))
-    results.append(("Docker Compose", test_docker_compose()))
-    results.append(("Makefile", test_makefile()))
-    results.append(("QuickStart", test_quickstart()))
-    results.append(("CI Workflow", test_ci_workflow()))
-    
-    print()
-    print("=" * 60)
-    print("Summary:")
-    print("=" * 60)
-    
+    for name, fn in tests:
+        try:
+            fn()
+            results.append((name, True))
+        except AssertionError as e:
+            results.append((name, False))
+        except Exception as e:
+            results.append((name, False))
+
     passed = sum(1 for _, r in results if r)
     total = len(results)
-    
+
     for name, result in results:
-        status = "PASS" if result else "WARN"
+        status = "PASS" if result else "FAIL"
         print(f"  [{status}] {name}")
-    
+
     print(f"\n{passed}/{total} tests passed")
-    
+
     if passed == total:
         print("\n✓ All systems operational!")
     elif passed >= 5:
         print("\n⚠ Most systems operational - some features may need setup")
     else:
         print("\n✗ Several issues need attention")
-    
+
     sys.exit(0 if passed >= 5 else 1)

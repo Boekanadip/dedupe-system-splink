@@ -48,11 +48,8 @@ const pageMeta = {
 }
 
 const initialDatasets = []
-
 const initialRuns = []
-
 const reviewSeed = []
-
 const modelSeed = [
   { id: 'MDL-0001', name: 'Splink CRM Linkage', family: 'Probabilistic record linkage', version: 'Repository integration', runtime: 'Python · DuckDB', status: 'Adapter pending', description: 'First planned engine integration based on the dedupe-system-splink repository.' },
   { id: 'MDL-0002', name: 'Future model slot', family: 'Classification / scoring', version: 'Not registered', runtime: 'Adapter interface', status: 'Planned', description: 'Reserved integration slot. No model is connected.' },
@@ -239,8 +236,15 @@ function App() {
   const [entityMembers, setEntityMembers] = useState([])
   const [entityMembersLoading, setEntityMembersLoading] = useState(false)
   const [conflicts, setConflicts] = useState([])
+  const [conflictStatus, setConflictStatus] = useState('')
+  const [conflictType, setConflictType] = useState('')
+  const [conflictSavingId, setConflictSavingId] = useState('')
+  const [conflictsError, setConflictsError] = useState('')
   const [entityTab, setEntityTab] = useState('clusters')
   const [entitiesLoading, setEntitiesLoading] = useState(false)
+  const [evaluation, setEvaluation] = useState(null)
+  const [evaluationLoading, setEvaluationLoading] = useState(false)
+  const [evaluationError, setEvaluationError] = useState('')
   const [workspaceSettings, setWorkspaceSettings] = useState({
     workspace_name: 'HyperData Intelligence',
     timezone: 'Asia/Jakarta',
@@ -332,19 +336,21 @@ function App() {
     setMobileMenu(false)
   }
   const loadWorkspaceSettings = async () => {
-    setSettingsLoading(true)
-    setSettingsError('')
+    setSettingsLoading(true);
+    setSettingsError("");
     try {
-      const payload = await dedupApi.getWorkspaceSettings()
-      setWorkspaceSettings(payload.settings)
-      setDark(payload.settings.theme === 'dark')
-      if (!userNavigated.current) setActivePage(payload.settings.default_landing_page)
+      const payload = await dedupApi.getWorkspaceSettings();
+      setWorkspaceSettings(payload.settings);
+      setSettingsDirty(false);
+      setDark(payload.settings.theme === "dark");
+      if (!userNavigated.current)
+        setActivePage(payload.settings.default_landing_page);
     } catch (error) {
-      setSettingsError(error.message || 'Failed to load workspace settings')
+      setSettingsError(error.message || "Failed to load workspace settings");
     } finally {
-      setSettingsLoading(false)
+      setSettingsLoading(false);
     }
-  }
+  };
   const loadRuns = async (page = 1, append = false) => {
     const requestId = ++runRegistryRequest.current
     setRunRegistryLoading(true)
@@ -446,10 +452,10 @@ function App() {
       dedupApi.getOutputDestinations()
         .then(res => setOutputDestinations(res.destinations || []))
         .catch(() => setOutputDestinations([]))
-      Promise.all([
+      Promise.resolve().then(() => Promise.all([
         dedupApi.getDatabaseStatus(),
         dedupApi.getDatabaseTables(),
-      ]).then(([status, tables]) => {
+      ])).then(([status, tables]) => {
         setDatabaseStatus(status)
         setDatabaseTables(tables.tables || [])
         setDatabaseIngestibleTables(tables.ingestible_tables || [])
@@ -496,14 +502,19 @@ function App() {
   }, [reviewTab])
   const loadEntities = async () => {
     setEntitiesLoading(true)
+    setConflictsError('')
     try {
       const [entitiesRes, conflictsRes] = await Promise.all([
         dedupApi.getSupabaseEntities().catch(() => ({ entities: [] })),
-        dedupApi.getSupabaseConflicts().catch(() => ({ conflicts: [] })),
+        dedupApi.getSupabaseConflicts({
+          status: conflictStatus || undefined,
+          conflict_type: conflictType || undefined,
+        }).catch((e) => ({ conflicts: [], error: e.message || e })),
       ])
       const ents = entitiesRes.entities || []
       setEntities(ents)
       setConflicts(conflictsRes.conflicts || [])
+      setConflictsError(conflictsRes.error || '')
       if (ents.length) {
         selectEntity(ents[0])
       }
@@ -525,9 +536,39 @@ function App() {
       setEntityMembersLoading(false)
     }
   }
+  const resolveConflict = async (conflict, status) => {
+    setConflictSavingId(conflict.conflict_id)
+    try {
+      await dedupApi.resolveSupabaseConflict(conflict.conflict_id, status)
+      flash(`Conflict ${conflict.conflict_type} updated to ${status}.`)
+      await loadEntities()
+    } catch (e) {
+      flash(`Failed to update conflict: ${e.message || e}`)
+    } finally {
+      setConflictSavingId('')
+    }
+  }
+  const loadEvaluation = async () => {
+    setEvaluationLoading(true)
+    setEvaluationError('')
+    try {
+      const res = await dedupApi.getEvaluation()
+      setEvaluation(res)
+    } catch (e) {
+      setEvaluation(null)
+      setEvaluationError(e.message || e)
+    } finally {
+      setEvaluationLoading(false)
+    }
+  }
   useEffect(() => {
     if (activePage === 'entities' && liveState === 'live') {
       loadEntities()
+    }
+  }, [activePage, liveState, conflictStatus, conflictType])
+  useEffect(() => {
+    if (activePage === 'analytics' && liveState === 'live') {
+      loadEvaluation()
     }
   }, [activePage, liveState])
   const loadModelData = async () => {
@@ -903,6 +944,7 @@ function App() {
     try {
       const payload = await dedupApi.saveWorkspaceSettings(workspaceSettings)
       setWorkspaceSettings(payload.settings)
+      setSettingsDirty(false)
       setDark(payload.settings.theme === 'dark')
       flash('Workspace settings saved on the backend.')
     } catch (error) {
@@ -913,6 +955,7 @@ function App() {
     }
   }
   const setWorkspaceSetting = (key, value) => {
+    setSettingsDirty(true)
     setWorkspaceSettings(current => ({ ...current, [key]: value }))
   }
   const exportReviews = () => {
@@ -1975,6 +2018,27 @@ function App() {
               Conflicts <span>{conflicts.length}</span>
             </button>
           </div>
+          {entityTab === 'conflicts' && (
+            <div className="table-toolbar review-toolbar">
+              <div className="select-wrap">
+                <Filter size={14}/>
+                <select aria-label="Filter conflicts by status" value={conflictStatus} onChange={event => setConflictStatus(event.target.value)}>
+                  <option value="">Semua status</option>
+                  <option value="OPEN">OPEN</option>
+                  <option value="RESOLVED">RESOLVED</option>
+                  <option value="DISMISSED">DISMISSED</option>
+                </select>
+              </div>
+              <div className="select-wrap">
+                <Filter size={14}/>
+                <select aria-label="Filter conflicts by type" value={conflictType} onChange={event => setConflictType(event.target.value)}>
+                  <option value="">Semua jenis</option>
+                  <option value="PHONE_FORMAT_VARIATION">PHONE_FORMAT_VARIATION</option>
+                  <option value="EMAIL_ALIAS_VARIATION">EMAIL_ALIAS_VARIATION</option>
+                </select>
+              </div>
+            </div>
+          )}
           {entityTab === 'clusters' ? (
             <div className="pair-list">
               {entities.map(ent => (
@@ -1994,7 +2058,7 @@ function App() {
                   <p>{ent.city ? `${ent.city} · ` : ''}{ent.email || ent.phone_number || 'Master identity profile'}</p>
                   <div className="pair-item-bottom">
                     <small>{ent.member_count} member records</small>
-                    <small>{ent.updated_at ? new Date(ent.updated_at).toLocaleDateString() : '—'}</small>
+                    <small>{ent.updated_at ? new Date(ent.updated_at).toLocaleDateString() : 'Tanggal tidak tersedia'}</small>
                   </div>
                 </button>
               ))}
@@ -2008,7 +2072,17 @@ function App() {
             </div>
           ) : (
             <div className="pair-list">
-              {conflicts.map(conf => (
+              {conflictsError && (
+                <div className="empty-state small-empty">
+                  <b>Gagal memuat konflik</b>
+                  <span>{conflictsError}</span>
+                  <Button onClick={loadEntities}>Coba lagi</Button>
+                </div>
+              )}
+              {!conflictsError && entitiesLoading && (
+                <div className="empty-state small-empty"><span>Memuat konflik...</span></div>
+              )}
+              {!conflictsError && !entitiesLoading && conflicts.map(conf => (
                 <div className="pair-item" key={conf.conflict_id}>
                   <div className="pair-item-top">
                     <b>{conf.conflict_type}</b>
@@ -2022,15 +2096,23 @@ function App() {
                   <p>{conf.description}</p>
                   <div className="pair-item-bottom">
                     <small>Entity: {conf.entity_id || 'Unassigned'}</small>
-                    <small>{conf.created_at ? new Date(conf.created_at).toLocaleDateString() : '—'}</small>
+                    <small>{conf.created_at ? new Date(conf.created_at).toLocaleDateString() : 'Tanggal tidak tersedia'}</small>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      disabled={conflictSavingId === conf.conflict_id}
+                      onClick={() => resolveConflict(conf, conf.status === 'OPEN' ? 'RESOLVED' : 'OPEN')}
+                    >
+                      {conflictSavingId === conf.conflict_id ? 'Menyimpan...' : conf.status === 'OPEN' ? 'Resolve' : 'Reopen'}
+                    </button>
                   </div>
                 </div>
               ))}
-              {conflicts.length === 0 && (
+              {!conflictsError && !entitiesLoading && conflicts.length === 0 && (
                 <div className="empty-state small-empty">
                   <CheckCircle2 size={22}/>
-                  <b>No conflicts recorded</b>
-                  <span>All customer identities reconciled without conflicts.</span>
+                  <b>Tidak ada konflik pada filter ini</b>
+                  <span>Ubah status atau jenis untuk melihat konflik lain.</span>
                 </div>
               )}
             </div>
@@ -2052,10 +2134,10 @@ function App() {
               <div className="record-card" style={{ marginBottom: '14px' }}>
                 <span className="record-label">MASTER GOLDEN CUSTOMER</span>
                 <h4>{selectedEntity.master_record_id || selectedEntity.entity_id}</h4>
-                <div><small>Full name</small><b>{[selectedEntity.first_name, selectedEntity.last_name].filter(Boolean).join(' ') || '—'}</b></div>
-                <div><small>Email</small><b>{selectedEntity.email || '—'}</b></div>
-                <div><small>Phone</small><b>{selectedEntity.phone_number || '—'}</b></div>
-                <div><small>City</small><b>{selectedEntity.city || '—'}</b></div>
+                <div><small>Full name</small><b>{[selectedEntity.first_name, selectedEntity.last_name].filter(Boolean).join(' ') || 'Tidak ada'}</b></div>
+                <div><small>Email</small><b>{selectedEntity.email || 'Tidak ada'}</b></div>
+                <div><small>Phone</small><b>{selectedEntity.phone_number || 'Tidak ada'}</b></div>
+                <div><small>City</small><b>{selectedEntity.city || 'Tidak ada'}</b></div>
               </div>
 
               <div className="card-header" style={{ padding: '0 0 8px 0' }}>
@@ -2086,10 +2168,10 @@ function App() {
                       {entityMembers.map(mem => (
                         <tr key={mem.record_id}>
                           <td><b>{mem.record_id}</b></td>
-                          <td>{[mem.first_name, mem.last_name].filter(Boolean).join(' ') || '—'}</td>
-                          <td>{mem.email || '—'}</td>
-                          <td>{mem.phone_number || '—'}</td>
-                          <td>{[mem.address, mem.city].filter(Boolean).join(', ') || '—'}</td>
+                          <td>{[mem.first_name, mem.last_name].filter(Boolean).join(' ') || 'Tidak ada'}</td>
+                          <td>{mem.email || 'Tidak ada'}</td>
+                          <td>{mem.phone_number || 'Tidak ada'}</td>
+                          <td>{[mem.address, mem.city].filter(Boolean).join(', ') || 'Tidak ada'}</td>
                           <td><span className="status-pill neutral">{mem.membership_source || 'linkage'}</span></td>
                         </tr>
                       ))}
@@ -2294,17 +2376,40 @@ function App() {
       ['REVIEW', liveStats.review, 'amber'],
       ['NON_MATCH', liveStats.non_matches, 'grey'],
     ] : []
+    const evaluated = evaluation?.status === 'evaluated'
+    const metricValue = value => evaluated && typeof value === 'number' ? value.toFixed(3) : 'Tidak tersedia'
+    const reviewRate = evaluated && typeof evaluation.review_rate === 'number'
+      ? evaluation.review_rate
+      : total ? liveStats.review / total : null
+    const evaluationDetail = evaluationError || (evaluation?.status === 'error' ? evaluation.detail : '')
     return <>
       <PageHeader title={meta[0]} subtitle={meta[1]} actions={<div className="date-control"><CalendarDays size={15}/> All available data</div>} />
-      <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Prediction counts are not evaluation metrics</b><p>Precision, recall, and F1 require independently reviewed gold labels and documented evaluation splits. Those inputs are not available through the current API.</p></div></div>
-      <div className="metrics-grid"><MetricCard label="Precision" value="—" change="Unavailable" caption="gold evaluation required" icon={TargetIcon} tone="mint"/><MetricCard label="Recall" value="—" change="Unavailable" caption="gold evaluation required" icon={Gauge} tone="blue"/><MetricCard label="F1 score" value="—" change="Unavailable" caption="gold evaluation required" icon={Activity} tone="violet"/><MetricCard label="Review rate" value={total ? `${((liveStats.review / total) * 100).toFixed(1)}%` : '—'} change={liveState==='live'?'Live':'Unavailable'} caption="live output share" icon={ListChecks} tone="amber" trend="down"/></div>
+      <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Prediction counts are not evaluation metrics</b><p>Precision, recall, dan F1 dihitung dari gold label oleh endpoint /api/evaluation. Jumlah prediksi di halaman ini tetap berasal dari /api/stats.</p></div></div>
+      <div className="metrics-grid">
+        <MetricCard label="Precision" value={metricValue(evaluation?.precision)} change={evaluated ? `${evaluation.evaluation_samples} pasangan` : 'Belum dievaluasi'} caption={evaluated ? evaluation.gold_source : 'menunggu /api/evaluation'} icon={TargetIcon} tone="mint"/>
+        <MetricCard label="Recall" value={metricValue(evaluation?.recall)} change={evaluated ? `${evaluation.confusion_matrix?.fn || 0} false negative` : 'Belum dievaluasi'} caption={evaluated ? evaluation.prediction_source : 'menunggu /api/evaluation'} icon={Gauge} tone="blue"/>
+        <MetricCard label="F1 score" value={metricValue(evaluation?.f1)} change={evaluated ? 'dari gold label' : 'Belum dievaluasi'} caption={evaluated ? evaluation.prediction_source : 'menunggu /api/evaluation'} icon={Activity} tone="violet"/>
+        <MetricCard label="Review rate" value={reviewRate === null ? 'Tidak tersedia' : `${(reviewRate * 100).toFixed(1)}%`} change={evaluated ? 'dari evaluasi' : liveState === 'live' ? 'Live' : 'Unavailable'} caption={evaluated ? 'seluruh prediksi evaluasi' : 'live output share'} icon={ListChecks} tone="amber" trend="down"/>
+      </div>
       <div className="analytics-grid">
-        <Card className="chart-card"><div className="card-header"><div><h3>Evaluation trend</h3><p>No evaluation history endpoint is available.</p></div><StatusPill value="Unavailable"/></div><div className="empty-state small-empty"><SearchX size={20}/><b>No evaluation runs</b><span>Record gold-label evaluations before displaying model performance.</span></div></Card>
+        <Card className="chart-card">
+          <div className="card-header"><div><h3>Sweep threshold</h3><p>{evaluated ? `${evaluation.prediction_source} dibanding ${evaluation.gold_source}` : 'Menunggu hasil evaluasi'}</p></div><StatusPill value={evaluated ? 'Evaluated' : evaluation?.status || 'Unavailable'}/></div>
+          {evaluationLoading && <div className="empty-state small-empty"><span>Memuat evaluasi dari /api/evaluation...</span></div>}
+          {!evaluationLoading && evaluationDetail && (
+            <div className="empty-state small-empty"><SearchX size={20}/><b>Evaluasi gagal</b><span>{evaluationDetail}</span><Button onClick={loadEvaluation}>Coba lagi</Button></div>
+          )}
+          {!evaluationLoading && !evaluationDetail && evaluated && evaluation.history?.length > 0 && (
+            <div className="quality-rows">{evaluation.history.map(item => <div key={item.threshold}><div><span>{item.label}</span><b>F1 {item.f1.toFixed(2)}</b></div><div className="quality-track"><i style={{width:`${item.f1 * 100}%`}}/></div></div>)}</div>
+          )}
+          {!evaluationLoading && !evaluationDetail && evaluated && !evaluation.history?.length && (
+            <div className="empty-state small-empty"><b>Tidak ada sweep threshold</b><span>Endpoint tidak mengembalikan riwayat threshold untuk evaluasi ini.</span></div>
+          )}
+        </Card>
         <Card className="quality-card">
           <div className="card-header"><div><h3>Prediction decisions</h3><p>Live Splink output counts, not quality scores</p></div></div>
           {total ? <div className="quality-rows">{counts.map(([label, count, color]) => <div key={label}><div><span>{label}</span><b>{count.toLocaleString()} · {((count / total) * 100).toFixed(1)}%</b></div><div className="quality-track"><i className={color} style={{width:`${(count / total) * 100}%`}}/></div></div>)}</div> : <div className="empty-state small-empty"><SearchX size={20}/><b>Prediction data unavailable</b><span>Connect to FastAPI to view current decision counts.</span></div>}
         </Card>
-        <Card className="evaluation-breakdown"><div className="card-header"><div><h3>Evaluation checklist</h3><p>Evidence required before trusting model metrics</p></div></div><div className="checklist-item"><CheckCircle2 size={16}/><div><b>Gold labels separated from silver labels</b><small>Use human-reviewed labels as the trusted evaluation reference.</small></div><StatusPill value="Required"/></div><div className="checklist-item"><AlertTriangle size={16}/><div><b>Disputed identity cases documented</b><small>Record known conflicts and adjudication decisions.</small></div><StatusPill value="Review"/></div><div className="checklist-item"><CircleDot size={16}/><div><b>Threshold and model version captured</b><small>Store the exact configuration used for every evaluation.</small></div><StatusPill value="Planned"/></div></Card>
+        <Card className="evaluation-breakdown"><div className="card-header"><div><h3>Evaluation checklist</h3><p>Evidence required before trusting model metrics</p></div></div><div className="checklist-item"><CheckCircle2 size={16}/><div><b>Gold labels separated from silver labels</b><small>Use human-reviewed labels as the trusted evaluation reference.</small></div><StatusPill value="Required"/></div><div className="checklist-item"><AlertTriangle size={16}/><div><b>Disputed identity cases documented</b><small>Record known conflicts and adjudication decisions.</small></div><StatusPill value="Review"/></div><div className="checklist-item"><CircleDot size={16}/><div><b>Threshold documented</b><small>Sweep threshold tersedia dari /api/evaluation saat evaluasi berhasil.</small></div><StatusPill value={evaluated ? 'Tersedia' : 'Planned'}/></div></Card>
       </div>
     </>
   }
@@ -2584,55 +2689,311 @@ function App() {
       <PageHeader
         title={meta[0]}
         subtitle={meta[1]}
-        actions={<Button variant="primary" icon={Save} disabled={settingsLoading || settingsSaving} onClick={saveWorkspaceSettings}>{settingsSaving ? 'Saving…' : 'Save changes'}</Button>}
+        actions={
+          <Button
+            variant="primary"
+            icon={Save}
+            disabled={settingsLoading || settingsSaving}
+            onClick={saveWorkspaceSettings}
+          >
+            {settingsSaving ? "Saving…" : "Save changes"}
+          </Button>
+        }
       />
-      {settingsError && <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Settings need attention</b><p>{settingsError}</p><Button onClick={loadWorkspaceSettings}>Retry loading settings</Button></div></div>}
+      {settingsError && (
+        <div className="info-banner amber-banner">
+          <CircleAlert size={17} />
+          <div>
+            <b>Settings need attention</b>
+            <p>{settingsError}</p>
+            <Button onClick={loadWorkspaceSettings}>
+              Retry loading settings
+            </Button>
+          </div>
+        </div>
+      )}
       <div className="settings-layout">
         <Card className="settings-menu">
-          <button className="selected" type="button"><Settings size={15}/> General <ChevronRight size={14}/></button>
-          <button type="button" onClick={() => document.getElementById('settings-appearance')?.scrollIntoView({ behavior: 'smooth' })}><Sun size={15}/> Appearance <ChevronRight size={14}/></button>
-          <button type="button" onClick={() => document.getElementById('settings-processing')?.scrollIntoView({ behavior: 'smooth' })}><Workflow size={15}/> Processing defaults <ChevronRight size={14}/></button>
-          <button type="button" onClick={() => document.getElementById('settings-output')?.scrollIntoView({ behavior: 'smooth' })}><Database size={15}/> Output defaults <ChevronRight size={14}/></button>
-          <button type="button" onClick={() => flash('Export preferences are not available in the current settings API.')}><Download size={15}/> Export preferences <ChevronRight size={14}/></button>
-          <button type="button" onClick={() => flash('Security preferences are managed by the deployment administrator.')}><ShieldCheck size={15}/> Security <ChevronRight size={14}/></button>
+          <button className="selected" type="button">
+            <Settings size={15} /> General <ChevronRight size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              document
+                .getElementById("settings-appearance")
+                ?.scrollIntoView({ behavior: "smooth" })
+            }
+          >
+            <Sun size={15} /> Appearance <ChevronRight size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              document
+                .getElementById("settings-processing")
+                ?.scrollIntoView({ behavior: "smooth" })
+            }
+          >
+            <Workflow size={15} /> Processing defaults{" "}
+            <ChevronRight size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              document
+                .getElementById("settings-output")
+                ?.scrollIntoView({ behavior: "smooth" })
+            }
+          >
+            <Database size={15} /> Output defaults <ChevronRight size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              flash(
+                "Export preferences are not available in the current settings API.",
+              )
+            }
+          >
+            <Download size={15} /> Export preferences <ChevronRight size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              flash(
+                "Security preferences are managed by the deployment administrator.",
+              )
+            }
+          >
+            <ShieldCheck size={15} /> Security <ChevronRight size={14} />
+          </button>
         </Card>
         <div className="settings-content">
           <Card className="settings-card">
-            <div className="settings-card-title"><div><h3>Workspace profile</h3><p>Identity and regional preferences for this environment.</p></div><Layers3 size={18}/></div>
+            <div className="settings-card-title">
+              <div>
+                <h3>Workspace profile</h3>
+                <p>Identity and regional preferences for this environment.</p>
+              </div>
+              <Layers3 size={18} />
+            </div>
             <div className="form-grid">
-              <Field label="Workspace name"><input value={workspaceSettings.workspace_name} disabled={settingsLoading} onChange={event => setWorkspaceSetting('workspace_name', event.target.value)}/></Field>
-              <Field label="Timezone"><select value={workspaceSettings.timezone} disabled={settingsLoading} onChange={event => setWorkspaceSetting('timezone', event.target.value)}><option>Asia/Jakarta</option><option>UTC</option><option>Asia/Singapore</option></select></Field>
-              <Field label="Default landing page"><select value={workspaceSettings.default_landing_page} disabled={settingsLoading} onChange={event => setWorkspaceSetting('default_landing_page', event.target.value)}><option value="dashboard">Overview</option><option value="processing">Processing</option><option value="review">Review queue</option></select></Field>
-              <Field label="Date format"><select value={workspaceSettings.date_format} disabled={settingsLoading} onChange={event => setWorkspaceSetting('date_format', event.target.value)}><option>DD MMM YYYY</option><option>YYYY-MM-DD</option><option>MM/DD/YYYY</option></select></Field>
+              <Field label="Workspace name">
+                <input
+                  value={workspaceSettings.workspace_name}
+                  disabled={settingsLoading}
+                  onChange={(event) =>
+                    setWorkspaceSetting("workspace_name", event.target.value)
+                  }
+                />
+              </Field>
+              <Field label="Timezone">
+                <select
+                  value={workspaceSettings.timezone}
+                  disabled={settingsLoading}
+                  onChange={(event) =>
+                    setWorkspaceSetting("timezone", event.target.value)
+                  }
+                >
+                  <option>Asia/Jakarta</option>
+                  <option>UTC</option>
+                  <option>Asia/Singapore</option>
+                </select>
+              </Field>
+              <Field label="Default landing page">
+                <select
+                  value={workspaceSettings.default_landing_page}
+                  disabled={settingsLoading}
+                  onChange={(event) =>
+                    setWorkspaceSetting(
+                      "default_landing_page",
+                      event.target.value,
+                    )
+                  }
+                >
+                  <option value="dashboard">Overview</option>
+                  <option value="processing">Processing</option>
+                  <option value="review">Review queue</option>
+                </select>
+              </Field>
+              <Field label="Date format">
+                <select
+                  value={workspaceSettings.date_format}
+                  disabled={settingsLoading}
+                  onChange={(event) =>
+                    setWorkspaceSetting("date_format", event.target.value)
+                  }
+                >
+                  <option>DD MMM YYYY</option>
+                  <option>YYYY-MM-DD</option>
+                  <option>MM/DD/YYYY</option>
+                </select>
+              </Field>
             </div>
           </Card>
           <Card className="settings-card" id="settings-appearance">
-            <div className="settings-card-title"><div><h3>Appearance</h3><p>Choose a workspace display theme.</p></div><Moon size={18}/></div>
+            <div className="settings-card-title">
+              <div>
+                <h3>Appearance</h3>
+                <p>Choose a workspace display theme.</p>
+              </div>
+              <Moon size={18} />
+            </div>
             <div className="theme-choices">
-              <button className={workspaceSettings.theme === 'light' ? 'chosen' : ''} onClick={() => { setWorkspaceSetting('theme', 'light'); setDark(false) }}><div className="theme-thumb light-thumb"><i/><i/><i/></div><b>Light</b><small>Bright and clean</small></button>
-              <button className={workspaceSettings.theme === 'dark' ? 'chosen' : ''} onClick={() => { setWorkspaceSetting('theme', 'dark'); setDark(true) }}><div className="theme-thumb dark-thumb"><i/><i/><i/></div><b>Dark</b><small>Low-light workspace</small></button>
+              <button
+                className={workspaceSettings.theme === "light" ? "chosen" : ""}
+                onClick={() => {
+                  setWorkspaceSetting("theme", "light");
+                  setDark(false);
+                }}
+              >
+                <div className="theme-thumb light-thumb">
+                  <i />
+                  <i />
+                  <i />
+                </div>
+                <b>Light</b>
+                <small>Bright and clean</small>
+              </button>
+              <button
+                className={workspaceSettings.theme === "dark" ? "chosen" : ""}
+                onClick={() => {
+                  setWorkspaceSetting("theme", "dark");
+                  setDark(true);
+                }}
+              >
+                <div className="theme-thumb dark-thumb">
+                  <i />
+                  <i />
+                  <i />
+                </div>
+                <b>Dark</b>
+                <small>Low-light workspace</small>
+              </button>
             </div>
           </Card>
           <Card className="settings-card" id="settings-processing">
-            <div className="settings-card-title"><div><h3>Processing defaults</h3><p>Safe defaults applied when creating a new run.</p></div><SlidersHorizontal size={18}/></div>
-            <div className="setting-toggle"><div><b>Preserve source data</b><small>Never overwrite the original source dataset.</small></div><button aria-label="Preserve source data" aria-pressed={workspaceSettings.preserve_source_data} className={cx('toggle-switch', workspaceSettings.preserve_source_data && 'on')} onClick={() => setWorkspaceSetting('preserve_source_data', !workspaceSettings.preserve_source_data)}><i/></button></div>
-            <div className="setting-toggle"><div><b>Require output confirmation</b><small>Ask for confirmation before writing to a destination table.</small></div><button aria-label="Require output confirmation" aria-pressed={workspaceSettings.require_output_confirmation} className={cx('toggle-switch', workspaceSettings.require_output_confirmation && 'on')} onClick={() => setWorkspaceSetting('require_output_confirmation', !workspaceSettings.require_output_confirmation)}><i/></button></div>
-            <div className="setting-toggle"><div><b>Keep processing audit trail</b><small>Store run configuration, status, and output references.</small></div><button aria-label="Keep processing audit trail" aria-pressed={workspaceSettings.keep_processing_audit_trail} className={cx('toggle-switch', workspaceSettings.keep_processing_audit_trail && 'on')} onClick={() => setWorkspaceSetting('keep_processing_audit_trail', !workspaceSettings.keep_processing_audit_trail)}><i/></button></div>
+            <div className="settings-card-title">
+              <div>
+                <h3>Processing defaults</h3>
+                <p>Safe defaults applied when creating a new run.</p>
+              </div>
+              <SlidersHorizontal size={18} />
+            </div>
+            <div className="setting-toggle">
+              <div>
+                <b>Preserve source data</b>
+                <small>Never overwrite the original source dataset.</small>
+              </div>
+              <button
+                aria-label="Preserve source data"
+                aria-pressed={workspaceSettings.preserve_source_data}
+                className={cx(
+                  "toggle-switch",
+                  workspaceSettings.preserve_source_data && "on",
+                )}
+                onClick={() =>
+                  setWorkspaceSetting(
+                    "preserve_source_data",
+                    !workspaceSettings.preserve_source_data,
+                  )
+                }
+              >
+                <i />
+              </button>
+            </div>
+            <div className="setting-toggle">
+              <div>
+                <b>Require output confirmation</b>
+                <small>
+                  Ask for confirmation before writing to a destination table.
+                </small>
+              </div>
+              <button
+                aria-label="Require output confirmation"
+                aria-pressed={workspaceSettings.require_output_confirmation}
+                className={cx(
+                  "toggle-switch",
+                  workspaceSettings.require_output_confirmation && "on",
+                )}
+                onClick={() =>
+                  setWorkspaceSetting(
+                    "require_output_confirmation",
+                    !workspaceSettings.require_output_confirmation,
+                  )
+                }
+              >
+                <i />
+              </button>
+            </div>
+            <div className="setting-toggle">
+              <div>
+                <b>Keep processing audit trail</b>
+                <small>
+                  Store run configuration, status, and output references.
+                </small>
+              </div>
+              <button
+                aria-label="Keep processing audit trail"
+                aria-pressed={workspaceSettings.keep_processing_audit_trail}
+                className={cx(
+                  "toggle-switch",
+                  workspaceSettings.keep_processing_audit_trail && "on",
+                )}
+                onClick={() =>
+                  setWorkspaceSetting(
+                    "keep_processing_audit_trail",
+                    !workspaceSettings.keep_processing_audit_trail,
+                  )
+                }
+              >
+                <i />
+              </button>
+            </div>
           </Card>
           <Card className="settings-card" id="settings-output">
-            <div className="settings-card-title"><div><h3>Output defaults</h3><p>Where processed results are saved by default.</p></div><Database size={18}/></div>
-            <Field label="Default output destination" hint="Target used when saving processed results.">
-              <select value={workspaceSettings.default_output_destination} disabled={settingsLoading} onChange={event => setWorkspaceSetting('default_output_destination', event.target.value)}>
-                {outputDestinations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            <div className="settings-card-title">
+              <div>
+                <h3>Output defaults</h3>
+                <p>Where processed results are saved by default.</p>
+              </div>
+              <Database size={18} />
+            </div>
+            <Field
+              label="Default output destination"
+              hint="Target used when saving processed results."
+            >
+              <select
+                value={workspaceSettings.default_output_destination}
+                disabled={settingsLoading}
+                onChange={(event) =>
+                  setWorkspaceSetting(
+                    "default_output_destination",
+                    event.target.value,
+                  )
+                }
+              >
+                {outputDestinations.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
+                ))}
               </select>
             </Field>
-            <p className="settings-footnote-inline">Destination management lives in Run history → Output destinations.</p>
+            <p className="settings-footnote-inline">
+              Destination management lives in Run history → Output destinations.
+            </p>
           </Card>
-          <div className="settings-footnote"><ShieldCheck size={15}/> Workspace preferences persist on the backend. Connection credentials and output profiles are not included.</div>
+          <div className="settings-footnote">
+            <ShieldCheck size={15} /> Workspace preferences persist on the
+            backend. Connection credentials and output profiles are not
+            included.
+          </div>
         </div>
       </div>
     </>
-  )
+  );
 
   const renderPage = () => {
     switch (activePage) {

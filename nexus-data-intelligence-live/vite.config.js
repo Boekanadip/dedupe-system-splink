@@ -4,7 +4,8 @@ import react from '@vitejs/plugin-react'
 // Proxy keeps browser requests same-origin, so CORS is not involved in dev.
 export default defineConfig(({ mode }) => {
   const rootEnv = loadEnv(mode, '..', '')
-  const apiKey = rootEnv.DEDUP_API_KEY || ''
+  const currentEnv = loadEnv(mode, '.', '')
+  const apiKey = currentEnv.VITE_DEDUP_API_KEY || rootEnv.DEDUP_API_KEY || ''
   const proxyHeaders = apiKey ? { 'x-api-key': apiKey } : {}
 
   return {

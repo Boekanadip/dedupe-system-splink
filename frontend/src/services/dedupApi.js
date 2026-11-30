@@ -3,14 +3,18 @@
  * Semua request lewat proxy Vite; VITE_API_BASE_URL kosong = pakai proxy.
  */
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+const API_KEY = import.meta.env.VITE_DEDUP_API_KEY || ''
 
 async function request(path, options = {}) {
+  const headers = {
+    ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+    ...(API_KEY ? { 'x-api-key': API_KEY } : {}),
+    ...options.headers,
+  }
+
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
-    headers: {
-      ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-      ...options.headers,
-    },
+    headers,
   })
   if (!res.ok) {
     const body = await res.text().catch(() => '')
@@ -22,16 +26,26 @@ async function request(path, options = {}) {
 
 export const getPairDetail = (id1, id2) => request(`/api/pair/${id1}/${id2}`)
 export const getDatabaseStatus = () => request('/api/database/status').catch(() => null)
+export const getDatabaseTables = () => request('/api/database/tables').catch(() => null)
+export const ingestDatabaseTable = (table, limit = 5000) =>
+  request('/api/database/ingest', { method: 'POST', body: JSON.stringify({ table, limit }) })
+
 export const getSupabaseStatus = () => request('/api/supabase/status').catch(() => null)
+export const getSupabaseTables = () => request('/api/supabase/tables').catch(() => null)
+export const ingestSupabaseTable = (table, limit = 5000) =>
+  request('/api/supabase/ingest', { method: 'POST', body: JSON.stringify({ table, limit }) })
+
 export const getHealth = () => request('/health')
 export const getStats = () => request('/api/stats')
+export const getDatasets = () => request('/api/datasets').catch(() => null)
 export const getPairs = (page = 1, perPage = 50, status = 'REVIEW') =>
   request(`/api/pairs?page=${page}&per_page=${perPage}&status=${status}`)
 export const getModelInfo = () => request('/api/model/info')
 
 // POST wrappers
-export const runDedup = (selectedColumns = [], scope = 'sample') => {
+export const runDedup = (selectedColumns = [], scope = 'sample', datasetId = null) => {
   const params = new URLSearchParams({ scope })
+  if (datasetId) params.set('dataset_id', datasetId)
   selectedColumns.forEach(c => params.append('selected_columns', c))
   return request(`/api/run-dedup?${params}`, { method: 'POST' })
 }

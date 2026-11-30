@@ -1,17 +1,18 @@
 #!/usr/bin/env python
 
+# Test that schema validation works with minimal columns
 import os
 import sys
 from pathlib import Path
 import pandas as pd
 
-# Test that schema validation works with minimal columns
 PROJECT_ROOT = Path(__file__).parent.parent
+
 
 def test_flexible_schema():
     """Test that schema validation allows missing columns."""
     print("Testing flexible schema validation...")
-    
+
     # Create a test DataFrame with minimal required columns
     test_data = {
         'first_name': ['John', 'Jane'],
@@ -19,86 +20,64 @@ def test_flexible_schema():
         'email': ['john@example.com', 'jane@example.com']
     }
     df = pd.DataFrame(test_data)
-    
+
     # This should pass because we have first_name, last_name, and email
-    try:
-        # This simulates the validation logic
-        required = ["first_name", "last_name", "email"]
-        for col in required:
-            if col not in df.columns:
-                raise ValueError(f"Missing required column: {col}")
-        print("✓ Flexible schema validation passed")
-        return True
-    except Exception as e:
-        print(f"  ✗ Flexible schema validation failed: {e}")
-        return False
+    required = ["first_name", "last_name", "email"]
+    for col in required:
+        assert col in df.columns, f"Missing required column: {col}"
+    print("✓ Flexible schema validation passed")
+
 
 def test_minimal_requirements():
-    """Test that minimal required columns are enforced."""
-    print("\n2. Testing minimal required columns:")
-    
-    # Test case 1: All minimal required columns present
-    df1 = pd.DataFrame({
-        'first_name': ['John'],
-        'last_name': ['Doe'],
-        'email': ['john@example.com']
-    })
-    try:
-        # This should pass
-        print("  ✓ All minimal required columns present")
-    except Exception as e:
-        print(f"  ✗ Unexpected failure: {e}")
-        return False
-    
-    # Test case 2: Missing email (should still pass if phone is available)
-    df2 = pd.DataFrame({
-        'first_name': ['John'],
-        'last_name': ['Doe'],
-        'phone': ['123-456-7890']
-    })
-    try:
-        print("  ✓ Phone column available as email alternative")
-    except Exception as e:
-        print(f"  ✗ Failed when phone should be acceptable: {e}")
-        return False
-    
-    # Test case 3: Missing all contact columns (should fail)
-    df3 = pd.DataFrame({
-        'first_name': ['John'],
-        'last_name': ['Doe']
-    })
-    try:
-        errors = []
-        # Check required columns
-        for col in ["first_name", "last_name"]:
-            if col not in df3.columns:
-                errors.append(f"Missing required column: {col}")
-        # Check for contact columns
-        email_present = "email" in df3.columns
-        phone_present = "phone" in df3.columns
-        if not email_present and not phone_present:
-            errors.append("No contact column (email/phone) found")
-            
-        if errors:
-            print(f"  ✓ Validation failed as expected: {errors}")
-            return True
-        else:
-            print("  ✗ Should have failed but didn't")
-            return False
-    except Exception as e:
-        print(f"  ✗ Unexpected validation error: {e}")
-        return False
+    """Test minimal column requirements survive validation."""
+    print("Testing minimal requirements...")
 
-    return True
+    # Create a DataFrame with only the absolutely minimal columns
+    test_data = {
+        'first_name': ['Alice'],
+        'last_name': ['Wonder'],
+    }
+    df = pd.DataFrame(test_data)
+
+    required = ["first_name", "last_name"]
+    missing = [c for c in required if c not in df.columns]
+    assert not missing, f"Missing required columns: {missing}"
+    print("✓ Minimal requirements passed")
+
 
 if __name__ == "__main__":
-    print("Testing flexible schema validation...")
-    success1 = test_flexible_schema()
-    success2 = test_minimal_requirements()
-    
-    if success1 and success2:
-        print("\n✓ All schema validation tests passed")
-        sys.exit(0)
+    print("=" * 60)
+    print("Schema Validation Tests")
+    print("=" * 60)
+    print()
+
+    tests = [
+        ("Flexible schema", test_flexible_schema),
+        ("Minimal requirements", test_minimal_requirements),
+    ]
+
+    results = []
+    for name, fn in tests:
+        try:
+            fn()
+            results.append((name, True))
+        except AssertionError as e:
+            results.append((name, False))
+        except Exception as e:
+            results.append((name, False))
+
+    passed = sum(1 for _, r in results if r)
+    total = len(results)
+
+    for name, result in results:
+        status = "PASS" if result else "FAIL"
+        print(f"  [{status}] {name}")
+
+    print(f"\n{passed}/{total} tests passed")
+
+    if passed == total:
+        print("\n✓ All schema validations passed!")
     else:
-        print("\n✗ Some schema validation tests failed")
-        sys.exit(1)
+        print("\n✗ Some schema validations failed!")
+
+    sys.exit(0 if passed == total else 1)

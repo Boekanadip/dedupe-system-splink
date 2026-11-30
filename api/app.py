@@ -1,4 +1,4 @@
-"""FastAPI application for CRM entity resolution predictions."""
+"""FastAPI application"""
 import json
 import os
 import subprocess
@@ -10,7 +10,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import pandas as pd
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Request
+from fastapi import Body, FastAPI, HTTPException, Query, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 import tempfile
@@ -69,6 +69,7 @@ app.add_middleware(
 )
 
 PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.parquet"
+EVALUATION_PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.csv"
 MODEL_PATH = PROJECT_ROOT / "models" / "latest.json"
 REVIEW_AUDIT_PATH = PROJECT_ROOT / "data" / "labels" / "nexus_review_decisions.csv"
 REVIEW_AUDIT_LOCK = threading.RLock()
@@ -331,6 +332,22 @@ def register_dataset(dataset):
         except OSError as exc:
             tmp.unlink(missing_ok=True)
             raise HTTPException(status_code=500, detail="Could not persist dataset registry") from exc
+
+
+def read_upload_frame(content, suffix):
+    """Read an uploaded CSV/Parquet, auto-detecting the CSV delimiter."""
+    if suffix == ".parquet":
+        return pd.read_parquet(io.BytesIO(content))
+    header = content[:8192].decode("utf-8-sig", errors="replace").splitlines()
+    header = next((line for line in header if line.strip()), "")
+    counts = {delimiter: header.count(delimiter) for delimiter in (",", ";", "\t", "|")}
+    delimiter = max(counts, key=counts.get) if max(counts.values()) else ","
+    return pd.read_csv(
+        io.BytesIO(content),
+        sep=delimiter,
+        encoding="utf-8-sig",
+        encoding_errors="replace",
+    )
 
 
 def validate_dataset_frame(frame):
@@ -1407,20 +1424,35 @@ def supabase_entity_members(entity_id: str, request: Request):
 
 
 @app.get("/api/supabase/conflicts")
-def supabase_conflicts(request: Request):
-    """List unresolved or documented entity conflicts."""
+def supabase_conflicts(
+    request: Request,
+    status: str | None = Query(None),
+    conflict_type: str | None = Query(None),
+):
+    """List entity conflicts, optionally filtered by status and type."""
     require_api_key(request)
+    clauses = []
+    params = []
+    if status is not None:
+        clauses.append("status = %s")
+        params.append(status.upper())
+    if conflict_type is not None:
+        clauses.append("conflict_type = %s")
+        params.append(conflict_type.upper())
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
     try:
         from api.db import get_supabase_connection
         with get_supabase_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET TRANSACTION READ ONLY")
                 cur.execute(
-                    """
+                    f"""
                     SELECT conflict_id, entity_id, record_id_l, record_id_r, conflict_type, description, status, created_at
-                    FROM public.entity_conflict
+                    FROM public.entity_conflict{where}
                     ORDER BY created_at DESC
-                    """
+                    """,
+                    tuple(params),
                 )
                 columns = ["conflict_id", "entity_id", "record_id_l", "record_id_r", "conflict_type", "description", "status", "created_at"]
                 rows = cur.fetchall()
@@ -1435,6 +1467,52 @@ def supabase_conflicts(request: Request):
         return JSONResponse({"conflicts": records, "total": len(records)})
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Failed to fetch conflicts: {type(exc).__name__}: {exc}")
+
+
+@app.post("/api/supabase/conflicts/{conflict_id}/resolve")
+def resolve_supabase_conflict(
+    conflict_id: str,
+    request: Request,
+    payload: dict | None = Body(default=None),
+):
+    """Update the workflow status of one documented entity conflict."""
+    require_api_key(request)
+    allowed_statuses = {"OPEN", "RESOLVED", "DISMISSED"}
+    next_status = str((payload or {}).get("status", "RESOLVED")).upper()
+    if next_status not in allowed_statuses:
+        raise HTTPException(status_code=422, detail=f"Unsupported conflict status: {next_status}")
+    try:
+        uuid.UUID(str(conflict_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid conflict_id") from exc
+
+    try:
+        from api.db import get_supabase_connection
+        with get_supabase_connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE public.entity_conflict
+                        SET status = %s
+                        WHERE conflict_id = %s
+                        RETURNING conflict_id, status
+                        """,
+                        (next_status, conflict_id),
+                    )
+                    row = cur.fetchone()
+                if row is None:
+                    raise HTTPException(status_code=404, detail="Conflict not found")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        return JSONResponse({"conflict_id": str(row[0]), "status": row[1]})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Failed to resolve conflict: {type(exc).__name__}: {exc}")
 
 
 @app.get("/api/database/status")
@@ -1487,9 +1565,7 @@ async def inspect_upload(request: Request, file: UploadFile = File(...)):
     if suffix not in {".csv", ".parquet"}:
         raise HTTPException(status_code=400, detail="Only CSV or Parquet files are supported")
     try:
-        import io
-        source = io.BytesIO(content)
-        frame = pd.read_parquet(source) if suffix == ".parquet" else pd.read_csv(source)
+        frame = read_upload_frame(content, suffix)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Invalid dataset file: {exc}")
     columns = [str(column) for column in frame.columns]
@@ -1526,12 +1602,16 @@ async def upload_dataset(
     target = DATASET_UPLOAD_DIR / f"{dataset_id}{suffix}"
     target.write_bytes(content)
     try:
-        frame = pd.read_parquet(target) if suffix == ".parquet" else pd.read_csv(target)
+        frame = read_upload_frame(content, suffix)
         if mapping is not None:
             validate_column_mapping(mapping, frame.columns)
             
         # Apply mapping first
         frame = prepare_upload_frame(frame, mapping)
+        if suffix == ".parquet":
+            frame.to_parquet(target, index=False)
+        else:
+            frame.to_csv(target, index=False)
         
         # Then validate final frame structure
         frame = validate_dataset_frame(frame)
@@ -1710,6 +1790,40 @@ def get_job(job_id: str, request: Request):
     return JSONResponse(job)
 
 
+@app.get("/api/jobs/{job_id}/results")
+def get_job_results(job_id: str, request: Request, page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=100)):
+    """Return results summary or scored pairs for a given job."""
+    require_api_key(request)
+    registry = read_job_registry()
+    job = next((item for item in registry["jobs"] if item["id"] == job_id), None)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    df = get_predictions()
+    if df is None:
+        return JSONResponse({"job_id": job_id, "pairs": [], "total": 0, "page": page, "per_page": per_page})
+    
+    total = len(df)
+    start = (page - 1) * per_page
+    sliced = df.iloc[start:start + per_page]
+    return JSONResponse({
+        "job_id": job_id,
+        "job": job,
+        "pairs": [
+            {
+                "record_id_l": row["record_id_l"],
+                "record_id_r": row["record_id_r"],
+                "match_probability": float(row["match_probability"]) if pd.notna(row.get("match_probability")) else None,
+                "decision": row.get("decision", "REVIEW"),
+            }
+            for _, row in sliced.iterrows()
+        ],
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+    })
+
+
 @app.post("/api/run-dedup")
 def run_dedup(
     selected_columns: list[str] | None = None,
@@ -1844,6 +1958,7 @@ def run_dedup(
 
 
 @app.get("/health")
+@app.get("/api/health")
 def health():
     """Health check endpoint."""
     model_version = None
@@ -1893,9 +2008,15 @@ def evaluation_metrics(request: Request):
     """Return model evaluation metrics computed against gold labels."""
     require_api_key(request)
     gold_path = PROJECT_ROOT / "data" / "labels" / "gold_labels_upgraded.csv"
-    preds_df = get_predictions()
-    
-    if not gold_path.exists() or preds_df is None:
+    preds_df = None
+    if EVALUATION_PREDICTIONS_PATH.exists():
+        preds_df = pd.read_csv(
+            EVALUATION_PREDICTIONS_PATH,
+            usecols=["record_id_l", "record_id_r", "match_probability", "decision"],
+            low_memory=False,
+        )
+
+    if not gold_path.exists() or preds_df is None or preds_df.empty:
         return JSONResponse({
             "status": "unavailable",
             "precision": 0.0,
@@ -1955,6 +2076,7 @@ def evaluation_metrics(request: Request):
             "confusion_matrix": {"tp": tp, "fp": fp, "fn": fn, "tn": tn},
             "evaluation_samples": len(m),
             "gold_source": gold_path.name,
+            "prediction_source": EVALUATION_PREDICTIONS_PATH.name,
             "history": history,
             "timestamp": pd.Timestamp.now("UTC").isoformat()
         })
