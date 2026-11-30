@@ -1527,6 +1527,9 @@ async def upload_dataset(
     target.write_bytes(content)
     try:
         frame = pd.read_parquet(target) if suffix == ".parquet" else pd.read_csv(target)
+        if mapping is not None:
+            validate_column_mapping(mapping, frame.columns)
+            
         # Apply mapping first
         frame = prepare_upload_frame(frame, mapping)
         
