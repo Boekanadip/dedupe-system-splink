@@ -8,15 +8,14 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.standardize import standardize
 from src.splink_model import train_and_predict
-from scripts.batch_predict import main as batch_predict_main
 
 
-def run_pipeline(csv_path: str = None, columns: list[str] | None = None, max_pairs: int = 10_000, sample_size: int | None = None):
+def run_pipeline(csv_path: str = None, columns: list[str] | None = None, max_pairs: int = 10_000, sample_size: int | None = None, supabase: bool = False, supabase_limit: int = 100):
     """
     Full auto-pipeline:
     1. CSV → Standardize
     2. Standardized → Splink Model → Predictions
-    3. Predictions → PostgreSQL
+    3. Predictions → Supabase public when supabase=True, else PostgreSQL
     4. Reload API
     """
     print("=" * 60)
@@ -72,14 +71,25 @@ def run_pipeline(csv_path: str = None, columns: list[str] | None = None, max_pai
         print(f"    ERROR Splink prediction failed: {e}")
         return False
     
-    # Step 3: Save to PostgreSQL
-    print("\n[3/4] Saving to PostgreSQL...")
-    try:
-        batch_predict_main()
-        print("    OK Saved to PostgreSQL")
-    except Exception as e:
-        print(f"    ERROR PostgreSQL save failed: {e}")
-        return False
+    # Step 3: Save to the configured destination
+    if supabase:
+        print("\n[3/4] Saving to Supabase public...")
+        try:
+            from scripts.sync_supabase_smoke import main as sync_supabase_main
+            sync_supabase_main(["--limit", str(supabase_limit), "--apply"])
+            print("    OK Saved to Supabase public")
+        except Exception as e:
+            print(f"    ERROR Supabase save failed: {e}")
+            return False
+    else:
+        print("\n[3/4] Saving to PostgreSQL...")
+        try:
+            from scripts.batch_predict import main as batch_predict_main
+            batch_predict_main()
+            print("    OK Saved to PostgreSQL")
+        except Exception as e:
+            print(f"    ERROR PostgreSQL save failed: {e}")
+            return False
     
     # Step 4: Reload API (simulated)
     print("\n[4/4] Pipeline complete!")
@@ -99,13 +109,22 @@ def run_pipeline(csv_path: str = None, columns: list[str] | None = None, max_pai
 if __name__ == "__main__":
     import argparse
 
-    ap = argparse.ArgumentParser(description="CRM auto-pipeline: CSV → standardize → Splink → Postgres.")
+    ap = argparse.ArgumentParser(description="CRM auto-pipeline: CSV -> standardize -> Splink -> destination.")
     ap.add_argument("csv", nargs="?", default=None, help="Path to raw CSV (default: bundled sample).")
     ap.add_argument("--columns", default=None, help="Comma-separated columns for dynamic matching.")
     ap.add_argument("--max-pairs", type=int, default=10_000, dest="max_pairs")
     ap.add_argument("--sample", type=int, default=None, help="Sample N rows from CSV (default: use all)")
+    ap.add_argument("--supabase", action="store_true", help="Write the smoke batch to Supabase public")
+    ap.add_argument("--supabase-limit", type=int, default=100, help="Rows synced to Supabase")
     ns = ap.parse_args()
 
     cols = [c.strip() for c in ns.columns.split(",")] if ns.columns else None
-    success = run_pipeline(ns.csv, columns=cols, max_pairs=ns.max_pairs, sample_size=ns.sample)
+    success = run_pipeline(
+        ns.csv,
+        columns=cols,
+        max_pairs=ns.max_pairs,
+        sample_size=ns.sample,
+        supabase=ns.supabase,
+        supabase_limit=ns.supabase_limit,
+    )
     sys.exit(0 if success else 1)

@@ -38,6 +38,14 @@ export const ingestSupabaseTable = (table, limit = 5000) =>
 export const getHealth = () => request('/health')
 export const getStats = () => request('/api/stats')
 export const getDatasets = () => request('/api/datasets').catch(() => null)
+export const getActivityFeed = (limit = 15) => request(`/api/activity?limit=${limit}`)
+export const getActivityTrend = async (days = 30, interval = 'day') => {
+  const payload = await request(`/api/activity/trend?days=${days}&interval=${interval}`)
+  return {
+    ...payload,
+    trend: (payload?.trend || []).map(point => ({ ...point, bucket: point.bucket || point.date })),
+  }
+}
 export const getPairs = (page = 1, perPage = 50, status = 'REVIEW') =>
   request(`/api/pairs?page=${page}&per_page=${perPage}&status=${status}`)
 export const getModelInfo = () => request('/api/model/info')

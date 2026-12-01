@@ -148,8 +148,13 @@ export const dedupApi = {
 
   getEvaluation: () => apiRequest('/api/evaluation'),
 
-  getActivityTrend: (days = 30) =>
-    apiRequest(`/api/activity/trend?days=${encodeURIComponent(days)}`),
+  getActivityTrend: async (days = 30, interval = 'day') => {
+    const payload = await apiRequest(`/api/activity/trend?days=${encodeURIComponent(days)}&interval=${encodeURIComponent(interval)}`)
+    return {
+      ...payload,
+      trend: (payload?.trend || []).map(point => ({ ...point, bucket: point.bucket || point.date })),
+    }
+  },
 
   getOutputDestinations: () => apiRequest('/api/output/destinations'),
 

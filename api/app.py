@@ -807,18 +807,47 @@ def update_workspace_settings(data: dict, request: Request):
 
 
 @app.get("/api/activity/trend")
-def activity_trend(request: Request, days: int = Query(30, ge=1, le=365)):
-    """Daily processing counts from the job registry and review audit."""
+def activity_trend(request: Request, days: int = Query(30, ge=1, le=365), interval: str = Query("day")):
+    """Processing counts in hour or day buckets, including empty intervals."""
     require_api_key(request)
-    today = datetime.now(timezone.utc).date()
-    dates = [(today - timedelta(days=offset)).isoformat()
-             for offset in range(days - 1, -1, -1)]
-    by_date = {date: {"date": date, "processed": 0, "runs": 0, "reviews": 0}
-               for date in dates}
+    if interval not in {"hour", "day"}:
+        raise HTTPException(status_code=422, detail="interval must be hour or day")
 
-    def add_count(date, field, value):
+    now = datetime.now(timezone.utc)
+    if interval == "hour":
+        end = now.replace(minute=0, second=0, microsecond=0)
+        buckets = [(end - timedelta(hours=offset)).strftime("%Y-%m-%dT%H:00:00Z")
+                   for offset in range(days * 24 - 1, -1, -1)]
+    else:
+        buckets = [(now.date() - timedelta(days=offset)).isoformat()
+                   for offset in range(days - 1, -1, -1)]
+
+    by_bucket = {
+        key: {"bucket": key, "date": key[:10], "processed": 0, "runs": 0, "reviews": 0}
+        for key in buckets
+    }
+
+    def bucket_of(value):
+        raw = str(value or "").strip()
+        if not raw:
+            return None
         try:
-            by_date[date][field] += int(value or 0)
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            prefix = raw[:13].replace(" ", "T") if interval == "hour" else raw[:10]
+            if interval == "hour" and len(prefix) == 13:
+                return f"{prefix}:00:00Z"
+            return prefix if len(prefix) == 10 else None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.astimezone(timezone.utc)
+        return parsed.strftime("%Y-%m-%dT%H:00:00Z" if interval == "hour" else "%Y-%m-%d")
+
+    def add_count(bucket, field, value):
+        if bucket not in by_bucket:
+            return
+        try:
+            by_bucket[bucket][field] += int(value or 0)
         except (TypeError, ValueError):
             pass
 
@@ -831,31 +860,29 @@ def activity_trend(request: Request, days: int = Query(30, ge=1, le=365)):
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            date = str(entry.get("timestamp") or "")[:10]
-            if date in by_date:
-                add_count(date, "processed", entry.get("rows", entry.get("processed_records")))
-                add_count(date, "runs", 1)
+            bucket = bucket_of(entry.get("timestamp"))
+            add_count(bucket, "processed", entry.get("rows", entry.get("processed_records")))
+            add_count(bucket, "runs", 1)
 
     for job in read_job_registry()["jobs"]:
-        date = str(job.get("created_at") or "")[:10]
-        if date not in by_date:
-            continue
-        add_count(date, "processed", job.get("records_count"))
-        add_count(date, "runs", 1)
+        bucket = bucket_of(job.get("created_at"))
+        add_count(bucket, "processed", job.get("records_count"))
+        add_count(bucket, "runs", 1)
 
     if REVIEW_AUDIT_PATH.exists():
         import csv
         with REVIEW_AUDIT_PATH.open("r", encoding="utf-8", newline="") as fh:
             for row in csv.DictReader(fh):
-                date = str(row.get("created_at") or "")[:10]
-                if date in by_date:
-                    by_date[date]["reviews"] += 1
+                add_count(bucket_of(row.get("created_at")), "reviews", 1)
 
-    trend = [by_date[date] for date in dates]
+    trend = [by_bucket[key] for key in buckets]
+    total = sum(point["processed"] for point in trend)
     return JSONResponse({
         "trend": trend,
         "days": days,
-        "total_processed": sum(d["processed"] for d in trend),
+        "interval": interval,
+        "total_processed": total,
+        "average_per_interval": round(total / len(trend), 1) if trend else 0,
     })
 
 

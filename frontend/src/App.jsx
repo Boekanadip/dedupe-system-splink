@@ -10,7 +10,7 @@ import {
   CheckCheck, Terminal, PanelLeftClose, PanelLeftOpen, Sun, Moon, Copy,
 } from 'lucide-react'
 import * as dedupApi from './services/dedupApi'
-import { getHealth, getStats, getPairs, getModelInfo, runDedup, reload, toReviewRow } from './services/dedupApi'
+import { getHealth, getStats, getPairs, getModelInfo, runDedup, reload, toReviewRow, getActivityFeed, getActivityTrend } from './services/dedupApi'
 
 const navigation = [
   { group: 'WORKSPACE', items: [
@@ -47,7 +47,7 @@ const pageMeta = {
 }
 
 const initialDatasets = [
-  { id: 'DS-0142', name: 'crm_customers_q4.csv', source: 'File upload', rows: '103,858', columns: 18, status: 'Validated', updated: 'Today, 08:42', size: '18.6 MB' },
+  { id: 'DS-0142', name: 'crm_customers_q4.csv', source: 'File upload', rows: '—', columns: 18, status: 'Validated', updated: 'Today, 08:42', size: '18.6 MB' },
   { id: 'DS-0141', name: 'customer_master', source: 'PostgreSQL', rows: '48,210', columns: 16, status: 'Validated', updated: 'Yesterday, 16:24', size: 'Database table' },
   { id: 'DS-0140', name: 'legacy_accounts.csv', source: 'File upload', rows: '21,504', columns: 12, status: 'Needs mapping', updated: 'Nov 18, 2026', size: '6.2 MB' },
   { id: 'DS-0139', name: 'crm_leads_staging', source: 'PostgreSQL', rows: '8,920', columns: 14, status: 'Validated', updated: 'Nov 17, 2026', size: 'Database table' },
@@ -55,7 +55,7 @@ const initialDatasets = [
 ]
 
 const initialRuns = [
-  { id: 'RUN-0268', dataset: 'crm_customers_q4.csv', engine: 'Splink CRM Linkage', status: 'Completed', records: '103,858', matched: '2,841', review: '1,284', started: 'Today, 08:42', duration: '04m 28s', output: 'di_results.run_0268' },
+  { id: 'RUN-0268', dataset: 'crm_customers_q4.csv', engine: 'Splink CRM Linkage', status: 'Completed', records: '—', matched: '2,841', review: '1,284', started: 'Today, 08:42', duration: '04m 28s', output: 'di_results.run_0268' },
   { id: 'RUN-0267', dataset: 'customer_master', engine: 'Splink CRM Linkage', status: 'Completed', records: '48,210', matched: '1,120', review: '486', started: 'Yesterday, 16:24', duration: '02m 51s', output: 'di_results.run_0267' },
   { id: 'RUN-0266', dataset: 'legacy_accounts.csv', engine: 'Splink CRM Linkage', status: 'Needs review', records: '21,504', matched: '—', review: '—', started: 'Nov 18, 2026', duration: '—', output: 'Pending review' },
   { id: 'RUN-0265', dataset: 'crm_leads_staging', engine: 'Splink CRM Linkage', status: 'Failed', records: '8,920', matched: '—', review: '—', started: 'Nov 17, 2026', duration: '00m 18s', output: 'No output written' },
@@ -114,11 +114,45 @@ function MiniBars({ values }) {
   return <div className="mini-bars" aria-hidden="true">{values.map((value, index) => <span key={index} style={{ height: `${value}%` }} />)}</div>
 }
 
-function TrendChart() {
-  const values = [37, 48, 43, 61, 56, 71, 66, 78, 68, 84, 76, 91]
-  const points = values.map((value, index) => `${(index / (values.length - 1)) * 620},${150 - value * 1.28}`).join(' ')
-  const area = `0,150 ${points} 620,150`
-  return <div className="trend-chart"><div className="chart-y-labels"><span>120k</span><span>90k</span><span>60k</span><span>30k</span><span>0</span></div><svg viewBox="0 0 620 160" preserveAspectRatio="none" role="img" aria-label="Illustrative 12 period processed records trend"><defs><linearGradient id="trend-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#4B83F0" stopOpacity=".24"/><stop offset="100%" stopColor="#4B83F0" stopOpacity="0"/></linearGradient></defs>{[20,55,90,125,150].map(y => <line key={y} x1="0" x2="620" y1={y} y2={y} stroke="#e9edf4" strokeDasharray="4 5" />)}<polygon points={area} fill="url(#trend-fill)"/><polyline points={points} fill="none" stroke="#4B83F0" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/><circle cx="620" cy={150 - values.at(-1) * 1.28} r="5" fill="#fff" stroke="#4B83F0" strokeWidth="3"/></svg><div className="chart-x-labels"><span>01 Nov</span><span>04 Nov</span><span>07 Nov</span><span>10 Nov</span><span>13 Nov</span><span>16 Nov</span><span>19 Nov</span></div></div>
+const activityRanges = {
+  '24h': { days: 1, interval: 'hour', label: 'Last 24 hours' },
+  '7d': { days: 7, interval: 'day', label: 'Last 7 days' },
+  '30d': { days: 30, interval: 'day', label: 'Last 30 days' },
+}
+
+function ActivityTrendChart({ points, interval }) {
+  const width = 600
+  const height = 156
+  const top = 12
+  const bottom = 144
+  const [activeIndex, setActiveIndex] = useState(points.length - 1)
+  const max = Math.max(...points.map(point => Number(point.processed) || 0), 1)
+  const coords = points.map((point, index) => ({
+    ...point,
+    index,
+    x: points.length === 1 ? width / 2 : 10 + (index / (points.length - 1)) * (width - 20),
+    y: bottom - ((Number(point.processed) || 0) / max) * (bottom - top),
+  }))
+  const line = coords.map(point => `${point.x},${point.y}`).join(' ')
+  const area = `${coords[0].x},${bottom} ${line} ${coords[coords.length - 1].x},${bottom}`
+  const bucketOf = point => point.bucket || point.date || ''
+  const shortLabel = point => {
+    const bucket = bucketOf(point)
+    return interval === 'hour' ? (bucket.slice(11, 16) || bucket.slice(5)) : bucket.slice(5)
+  }
+  const fullLabel = point =>
+    `${bucketOf(point) || 'Unknown interval'}: ${Number(point.processed || 0).toLocaleString()} processed · ${point.runs || 0} runs · ${point.reviews || 0} reviews`
+  return <div className="trend-chart">
+    <div className="chart-y-labels"><span>{max.toLocaleString()}</span><span>{Math.round(max / 2).toLocaleString()}</span><span>0</span></div>
+    <div className="trend-main">
+      <div className="trend-plot">
+        <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="activity-trend-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#4b83f0" stopOpacity=".22"/><stop offset="100%" stopColor="#4b83f0" stopOpacity="0"/></linearGradient></defs>{[top, (top + bottom) / 2, bottom].map(y => <line key={y} x1="0" x2={width} y1={y} y2={y} stroke="#e9edf4" strokeDasharray="4 5"/>)}<polygon points={area} fill="url(#activity-trend-fill)"/><polyline points={line} fill="none" stroke="#4b83f0" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/></svg>
+        <div className="trend-points">{coords.map(point => <button key={`${bucketOf(point)}-${point.index}`} type="button" className="trend-point" style={{ left: `${(point.x / width) * 100}%`, top: `${(point.y / height) * 100}%` }} aria-label={fullLabel(point)} aria-pressed={activeIndex === point.index} title={fullLabel(point)} onClick={() => setActiveIndex(point.index)} onFocus={() => setActiveIndex(point.index)}/>)}</div>
+      </div>
+      <div className="chart-x-labels"><span>{shortLabel(coords[0])}</span><span>{shortLabel(coords[Math.floor(coords.length / 2)])}</span><span>{shortLabel(coords[coords.length - 1])}</span></div>
+      <div className="chart-detail" aria-live="polite">{fullLabel(coords[Math.min(activeIndex, coords.length - 1)])}</div>
+    </div>
+  </div>
 }
 
 function Donut({ segments = [68, 22, 10] }) {
@@ -130,7 +164,10 @@ function Donut({ segments = [68, 22, 10] }) {
 
 function App() {
   const [activePage, setActivePage] = useState('dashboard')
-  const [dark, setDark] = useState(false)
+  const [dark, setDark] = useState(() => {
+    const saved = localStorage.getItem('theme')
+    return saved === 'dark'
+  })
   const [collapsed, setCollapsed] = useState(false)
   const [mobileMenu, setMobileMenu] = useState(false)
   const [globalSearch, setGlobalSearch] = useState('')
@@ -144,27 +181,74 @@ function App() {
     { icon: Database, title: 'Dataset validated', detail: 'crm_customers_q4.csv · 18 columns', time: '08:42 AM', tone: 'blue' },
     { icon: ShieldCheck, title: 'Database connection checked', detail: 'Analytics PostgreSQL · read-only test', time: 'Yesterday', tone: 'violet' },
   ])
-
+  const [activityFeedLoading, setActivityFeedLoading] = useState(false)
+  const [activityTrend, setActivityTrend] = useState([])
+  const [activityTrendMeta, setActivityTrendMeta] = useState(null)
+  const [activityTrendLoading, setActivityTrendLoading] = useState(false)
+  const [activityTrendError, setActivityTrendError] = useState('')
+  const [trendRange, setTrendRange] = useState('24h')
+  const [trendRefresh, setTrendRefresh] = useState(0)
   useEffect(() => {
-    fetch('/api/activity', { headers: { 'x-api-key': 'nexus-local-development-key' } })
-      .then(res => res.json())
-      .then(data => {
-        if (data.activities && Array.isArray(data.activities)) {
-          const mapped = data.activities.map(act => {
-            const iconMap = { review: ListChecks, dataset: Database, run: Workflow }
-            return {
-              icon: iconMap[act.type] || CheckCircle2,
-              title: act.title,
-              detail: act.detail,
-              time: act.time ? new Date(act.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Recent',
-              tone: act.tone || 'blue'
-            }
-          })
-          setActivityFeed(mapped)
-        }
+    const root = window.document.documentElement
+    if (dark) {
+      root.classList.add('dark-theme')
+      root.classList.remove('light-theme')
+      root.setAttribute('data-theme', 'dark')
+      root.setAttribute('color-scheme', 'dark')
+    } else {
+      root.classList.add('light-theme')
+      root.classList.remove('dark-theme')
+      root.setAttribute('data-theme', 'light')
+      root.setAttribute('color-scheme', 'light')
+    }
+    localStorage.setItem('theme', dark ? 'dark' : 'light')
+  }, [dark])
+
+  const loadActivityFeed = async () => {
+    setActivityFeedLoading(true)
+    try {
+      const data = await getActivityFeed(15)
+      if (Array.isArray(data.activities)) {
+        const iconMap = { review: ListChecks, dataset: Database, run: Workflow }
+        setActivityFeed(data.activities.map(act => ({
+          icon: iconMap[act.type] || CheckCircle2,
+          title: act.title,
+          detail: act.detail,
+          time: act.time ? new Date(act.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Recent',
+          tone: act.tone || 'blue',
+        })))
+      }
+      return true
+    } catch {
+      return false
+    } finally {
+      setActivityFeedLoading(false)
+    }
+  }
+  useEffect(() => { loadActivityFeed() }, [])
+  useEffect(() => {
+    let cancelled = false
+    const { days, interval } = activityRanges[trendRange]
+    setActivityTrendLoading(true)
+    setActivityTrendError('')
+    getActivityTrend(days, interval)
+      .then(payload => {
+        if (cancelled) return
+        setActivityTrend(payload.trend || [])
+        setActivityTrendMeta({
+          total: Number(payload.total_processed) || 0,
+          average: Number(payload.average_per_interval) || 0,
+        })
       })
-      .catch(() => {})
-  }, [])
+      .catch(error => {
+        if (cancelled) return
+        setActivityTrend([])
+        setActivityTrendMeta(null)
+        setActivityTrendError(error.message || 'Failed to load activity trend')
+      })
+      .finally(() => { if (!cancelled) setActivityTrendLoading(false) })
+    return () => { cancelled = true }
+  }, [trendRange, trendRefresh])
   const [selectedReview, setSelectedReview] = useState(reviewSeed[0])
   const [reviewTab, setReviewTab] = useState('queue')
   const [datasetFilter, setDatasetFilter] = useState('All')
@@ -423,10 +507,24 @@ function App() {
       <MetricCard label="Non-matches" value={liveStats ? liveStats.non_matches.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : '—'} caption="dari /api/stats" icon={CheckCheck} tone="mint" />
     </div>
     <div className="dashboard-grid">
-      <Card className="chart-card"><div className="card-header"><div><h3>Processing activity</h3><p>Records processed over the last 19 days</p></div><div className="chart-legend"><span><i/> Processed records</span><button onClick={() => flash('Chart range selector is a prototype control.')}>Last 19 days <ChevronDown size={13}/></button></div></div><TrendChart/><div className="chart-foot"><span><i className="legend-dot blue"/> Total processed <b>103,858</b></span><span><i className="legend-dot pale"/> Average / day <b>5,466</b></span></div></Card>
+      <Card className="chart-card">
+        <div className="card-header">
+          <div><h3>Processing activity</h3><p>{activityRanges[trendRange].label} · records from /api/activity/trend</p></div>
+          <div className="chart-legend">
+            <span><i/> Processed records</span>
+            <label className="chart-range"><span className="sr-only">Activity period</span><select value={trendRange} onChange={event => setTrendRange(event.target.value)}>{Object.entries(activityRanges).map(([key, range]) => <option key={key} value={key}>{range.label}</option>)}</select></label>
+            <button className="icon-button" aria-label="Refresh processing activity" disabled={activityTrendLoading} onClick={() => setTrendRefresh(tick => tick + 1)}><RefreshCw size={15}/></button>
+          </div>
+        </div>
+        {activityTrendError ? <div className="empty-state small-empty"><CircleAlert size={20}/><b>Activity trend unavailable</b><span>{activityTrendError}. Use refresh to retry.</span></div>
+          : activityTrendLoading && !activityTrend.length ? <div className="empty-state small-empty"><RefreshCw size={20}/><b>Loading activity trend…</b><span>Reading /api/activity/trend</span></div>
+          : activityTrend.length ? <ActivityTrendChart points={activityTrend} interval={activityRanges[trendRange].interval}/>
+          : <div className="empty-state small-empty"><CircleAlert size={20}/><b>No activity recorded</b><span>No processing activity in the selected period.</span></div>}
+        <div className="chart-foot"><span><i className="legend-dot blue"/> Total processed <b>{activityTrendMeta ? activityTrendMeta.total.toLocaleString() : '—'}</b></span><span><i className="legend-dot pale"/> Average / {activityRanges[trendRange].interval === 'hour' ? 'hour' : 'day'} <b>{activityTrendMeta ? activityTrendMeta.average.toLocaleString() : '—'}</b></span></div>
+      </Card>
       <Card className="distribution-card"><div className="card-header"><div><h3>Decision distribution</h3><p>Illustrative output classification</p></div><button className="icon-button" onClick={() => navigate('analytics')}><ArrowRight size={16}/></button></div><div className="donut-wrap"><Donut/><div className="donut-legend"><div><i className="green"/><span>Matched</span><b>68%</b></div><div><i className="amber"/><span>Review</span><b>22%</b></div><div><i className="grey"/><span>Non-match</span><b>10%</b></div></div></div><div className="distribution-note"><CircleAlert size={14}/> Threshold and decision counts depend on model configuration.</div></Card>
       <Card className="runs-card"><div className="card-header"><div><h3>Recent processing runs</h3><p>Latest activity across your workspace</p></div><button className="text-link" onClick={() => navigate('history')}>View all <ArrowRight size={14}/></button></div><div className="compact-run-list">{runs.slice(0, 4).map((run) => <div className="compact-run" key={run.id}><div className="run-symbol"><Workflow size={16}/></div><div className="compact-run-main"><b>{run.id} <span>· {run.dataset}</span></b><small>{run.started} <i/> {run.duration}</small></div><StatusPill value={run.status}/></div>)}</div></Card>
-      <Card className="activity-card"><div className="card-header"><div><h3>Workspace activity</h3><p>Recent operational events</p></div><button className="icon-button" onClick={() => flash('Activity feed refreshed in demo mode.')}><RefreshCw size={15}/></button></div><div className="activity-list">{activityFeed.map((item, index) => { const Icon = item.icon; return <div className="activity-item" key={index}><span className={`activity-symbol ${item.tone}`}><Icon size={15}/></span><div><b>{item.title}</b><p>{item.detail}</p></div><small>{item.time}</small></div> })}</div></Card>
+      <Card className="activity-card"><div className="card-header"><div><h3>Workspace activity</h3><p>Audit-backed events</p></div><button className="icon-button" aria-label="Refresh workspace activity" disabled={activityFeedLoading} onClick={async () => flash(await loadActivityFeed() ? 'Activity feed refreshed.' : 'Activity feed refresh failed.')}><RefreshCw size={15}/></button></div><div className="activity-list">{activityFeed.map((item, index) => { const Icon = item.icon; return <div className="activity-item" key={index}><span className={`activity-symbol ${item.tone}`}><Icon size={15}/></span><div><b>{item.title}</b><p>{item.detail}</p></div><small>{item.time}</small></div> })}</div></Card>
     </div>
     <div className="bottom-grid"><Card className="quick-card"><div className="card-header"><div><h3>Quick actions</h3><p>Start a common data task</p></div></div><div className="quick-actions"><button onClick={() => navigate('sources')}><span className="quick-icon blue"><CloudUpload size={18}/></span><b>Import data</b><small>Upload a file or connect a source</small><ArrowRight size={16}/></button><button onClick={() => navigate('processing')}><span className="quick-icon violet"><Play size={18}/></span><b>New processing run</b><small>Configure and execute a pipeline</small><ArrowRight size={16}/></button><button onClick={() => navigate('review')}><span className="quick-icon amber"><ListChecks size={18}/></span><b>Review matches</b><small>Resolve uncertain record pairs</small><ArrowRight size={16}/></button></div></Card><Card className="engine-card"><div className="engine-head"><span className="engine-icon"><BrainCircuit size={19}/></span><span className="engine-state"><i/> {liveState === 'live' ? 'Connected' : liveState === 'offline' ? 'Offline' : 'Checking…'}</span></div><h3>Splink CRM Linkage</h3><p>First processing engine planned from the existing deduplication repository.</p><div className="engine-meta"><span>Runtime <b>Python · DuckDB</b></span><span>Adapter <b>{liveState === 'live' ? (liveModel?.model_version || 'Connected') : 'Pending'}</b></span></div><button className="text-link" onClick={() => navigate('models')}>View model registry <ArrowRight size={14}/></button></Card></div>
   </>

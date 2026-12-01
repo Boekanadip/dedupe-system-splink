@@ -117,12 +117,288 @@ function MiniBars({ values }) {
   return <div className="mini-bars" aria-hidden="true">{values.map((value, index) => <span key={index} style={{ height: `${value}%` }} />)}</div>
 }
 
-function TrendChart() {
-  const values = [37, 48, 43, 61, 56, 71, 66, 78, 68, 84, 76, 91]
-  const points = values.map((value, index) => `${(index / (values.length - 1)) * 620},${150 - value * 1.28}`).join(' ')
-  const area = `0,150 ${points} 620,150`
-  return <div className="trend-chart"><div className="chart-y-labels"><span>120k</span><span>90k</span><span>60k</span><span>30k</span><span>0</span></div><svg viewBox="0 0 620 160" preserveAspectRatio="none" role="img" aria-label="Illustrative 12 period processed records trend"><defs><linearGradient id="trend-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#4B83F0" stopOpacity=".24"/><stop offset="100%" stopColor="#4B83F0" stopOpacity="0"/></linearGradient></defs>{[20,55,90,125,150].map(y => <line key={y} x1="0" x2="620" y1={y} y2={y} stroke="#e9edf4" strokeDasharray="4 5" />)}<polygon points={area} fill="url(#trend-fill)"/><polyline points={points} fill="none" stroke="#4B83F0" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/><circle cx="620" cy={150 - values.at(-1) * 1.28} r="5" fill="#fff" stroke="#4B83F0" strokeWidth="3"/></svg><div className="chart-x-labels"><span>01 Nov</span><span>04 Nov</span><span>07 Nov</span><span>10 Nov</span><span>13 Nov</span><span>16 Nov</span><span>19 Nov</span></div></div>
+const activityRanges = {
+  '24h': { days: 1, interval: 'hour', label: 'Last 24 hours' },
+  '7d': { days: 7, interval: 'day', label: 'Last 7 days' },
+  '30d': { days: 30, interval: 'day', label: 'Last 30 days' },
 }
+
+
+function ActivityTrendChart({ points = [], interval }) {
+  const width = 600;
+  const height = 170;
+  const top = 14;
+  const bottom = 140;
+  const paddingX = 12;
+
+  const [activeIndex, setActiveIndex] = useState(
+    Math.max(points.length - 1, 0)
+  );
+
+  // Prevent errors when there is no data
+  if (!points.length) return null;
+
+  const values = points.map(
+    point => Math.max(0, Number(point.processed) || 0)
+  );
+
+  const maxValue = Math.max(...values, 1);
+
+  // Rounded Y-axis scale
+  const scaleStep = Math.pow(
+    10,
+    Math.floor(Math.log10(maxValue))
+  );
+
+  const chartMax = Math.max(
+    Math.ceil(maxValue / scaleStep) * scaleStep,
+    scaleStep
+  );
+
+  const coords = points.map((point, index) => ({
+    ...point,
+    index,
+    x: points.length === 1
+      ? width / 2
+      : paddingX +
+        (index / (points.length - 1)) *
+        (width - paddingX * 2),
+    y: bottom -
+      (values[index] / chartMax) *
+      (bottom - top),
+  }));
+
+  const safeIndex = Math.min(
+    activeIndex,
+    coords.length - 1
+  );
+
+  const activePoint = coords[safeIndex];
+
+  // Smooth cubic Bézier line
+  const linePath = coords.reduce((path, point, index) => {
+    if (index === 0) {
+      return `M ${point.x} ${point.y}`;
+    }
+
+    const previous = coords[index - 1];
+    const middleX = (previous.x + point.x) / 2;
+
+    return (
+      path +
+      ` C ${middleX} ${previous.y},` +
+      ` ${middleX} ${point.y},` +
+      ` ${point.x} ${point.y}`
+    );
+  }, "");
+
+  // Gradient area
+  const areaPath =
+    `${linePath} ` +
+    `L ${coords[coords.length - 1].x} ${bottom} ` +
+    `L ${coords[0].x} ${bottom} Z`;
+
+  const bucketOf = point =>
+    point.bucket || point.date || "";
+
+  const shortLabel = point => {
+    const bucket = bucketOf(point);
+
+    if (!bucket) return "—";
+
+    if (interval === "hour") {
+      return bucket.slice(11, 16) || bucket.slice(5);
+    }
+
+    return bucket.slice(5, 10);
+  };
+
+  const fullLabel = point =>
+    `${bucketOf(point) || "Unknown interval"}: ` +
+    `${Number(point.processed || 0).toLocaleString()} processed · ` +
+    `${point.runs || 0} runs · ` +
+    `${point.reviews || 0} reviews`;
+
+  const yLabels = [
+    chartMax,
+    chartMax / 2,
+    0,
+  ];
+
+  const tooltipLeft = Math.min(
+    88,
+    Math.max(
+      12,
+      (activePoint.x / width) * 100
+    )
+  );
+
+  const tooltipTop = Math.max(
+    8,
+    (activePoint.y / height) * 100 - 8
+  );
+
+  return (
+    <div className="trend-chart">
+      <div className="chart-y-labels">
+        {yLabels.map((value, index) => (
+          <span key={index}>
+            {Math.round(value).toLocaleString()}
+          </span>
+        ))}
+      </div>
+
+      <div className="trend-main">
+        <div className="trend-plot">
+
+          <svg
+            viewBox={`0 0 ${width} ${height}`}
+            preserveAspectRatio="none"
+            role="img"
+            aria-label="Processing activity trend chart"
+          >
+            <defs>
+              <linearGradient
+                id="activity-trend-fill"
+                x1="0"
+                y1="0"
+                x2="0"
+                y2="1"
+              >
+                <stop
+                  offset="0%"
+                  stopColor="var(--chart-line)"
+                  stopOpacity="0.24"
+                />
+                <stop
+                  offset="100%"
+                  stopColor="var(--chart-line)"
+                  stopOpacity="0.01"
+                />
+              </linearGradient>
+            </defs>
+
+            {/* Horizontal grid */}
+            {yLabels.map((value, index) => {
+              const y =
+                bottom -
+                (value / chartMax) * (bottom - top);
+
+              return (
+                <line
+                  key={index}
+                  x1="0"
+                  x2={width}
+                  y1={y}
+                  y2={y}
+                  stroke="var(--chart-grid)"
+                  strokeDasharray="3 5"
+                />
+              );
+            })}
+
+            {/* Selected point guide */}
+            <line
+              x1={activePoint.x}
+              x2={activePoint.x}
+              y1={top}
+              y2={bottom}
+              stroke="var(--chart-average)"
+              strokeDasharray="4 5"
+              strokeOpacity="0.7"
+            />
+
+            {/* Area */}
+            <path
+              d={areaPath}
+              fill="url(#activity-trend-fill)"
+            />
+            {/* Main smooth line */}
+            <path
+              d={linePath}
+              fill="none"
+              stroke="var(--chart-line)"
+              strokeWidth="3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+            />
+
+            {/* Active point */}
+            <circle
+              cx={activePoint.x}
+              cy={activePoint.y}
+              r="7"
+              fill="var(--card-bg)"
+              stroke="var(--chart-line)"
+              strokeWidth="2.5"
+              vectorEffect="non-scaling-stroke"
+            />
+          </svg>
+
+          {/* Interactive points */}
+          <div className="trend-points">
+            {coords.map(point => (
+              <button
+                key={`${bucketOf(point)}-${point.index}`}
+                type="button"
+                className={`trend-point ${
+                  safeIndex === point.index
+                    ? "is-active"
+                    : ""
+                }`}
+                style={{
+                  left: `${(point.x / width) * 100}%`,
+                  top: `${(point.y / height) * 100}%`,
+                }}
+                aria-label={fullLabel(point)}
+                aria-pressed={safeIndex === point.index}
+                title={fullLabel(point)}
+                onClick={() => setActiveIndex(point.index)}
+                onFocus={() => setActiveIndex(point.index)}
+              />
+            ))}
+          </div>
+
+          {/* Floating tooltip */}
+          <div
+            className="trend-tooltip"
+            style={{
+              left: `${tooltipLeft}%`,
+              top: `${tooltipTop}%`,
+            }}
+          >
+            <strong>
+              {Number(activePoint.processed || 0).toLocaleString()}
+            </strong>
+            <span>Records processed</span>
+          </div>
+        </div>
+
+        {/* X-axis */}
+        <div className="chart-x-labels">
+          <span>{shortLabel(coords[0])}</span>
+
+          <span>
+            {shortLabel(
+              coords[Math.floor(coords.length / 2)]
+            )}
+          </span>
+
+          <span>
+            {shortLabel(coords[coords.length - 1])}
+          </span>
+        </div>
+
+        {/* Selected data details */}
+        <div className="chart-detail" aria-live="polite">
+          {fullLabel(activePoint)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 
 function Donut({ segments, total }) {
   let offset = 0
@@ -132,7 +408,10 @@ function Donut({ segments, total }) {
 
 function App() {
   const [activePage, setActivePage] = useState('dashboard')
-  const [dark, setDark] = useState(false)
+  const [dark, setDark] = useState(() => {
+    const saved = localStorage.getItem('theme')
+    return saved === 'dark'
+  })
   const [collapsed, setCollapsed] = useState(false)
   const [mobileMenu, setMobileMenu] = useState(false)
   const [globalSearch, setGlobalSearch] = useState('')
@@ -158,6 +437,21 @@ function App() {
   const [selectedReviewIds, setSelectedReviewIds] = useState(() => new Set())
   const [reviewerName, setReviewerName] = useState('')
   const [reviewReason, setReviewReason] = useState('')
+  useEffect(() => {
+    const root = window.document.documentElement
+    if (dark) {
+      root.classList.add('dark-theme')
+      root.classList.remove('light-theme')
+      root.setAttribute('data-theme', 'dark')
+      root.setAttribute('color-scheme', 'dark')
+    } else {
+      root.classList.add('light-theme')
+      root.classList.remove('dark-theme')
+      root.setAttribute('data-theme', 'light')
+      root.setAttribute('color-scheme', 'light')
+    }
+    localStorage.setItem('theme', dark ? 'dark' : 'light')
+  }, [dark])
   const [bulkReviewDecision, setBulkReviewDecision] = useState('MATCH')
   const [bulkReviewSaving, setBulkReviewSaving] = useState(false)
   const [datasetFilter, setDatasetFilter] = useState('All')
@@ -230,6 +524,12 @@ function App() {
   const [supabaseIngestingTable, setSupabaseIngestingTable] = useState('')
   const [activityFeed, setActivityFeed] = useState([])
   const [activityTrend, setActivityTrend] = useState([])
+  const [activityTrendMeta, setActivityTrendMeta] = useState(null)
+  const [activityTrendLoading, setActivityTrendLoading] = useState(false)
+  const [activityTrendError, setActivityTrendError] = useState('')
+  const [trendRange, setTrendRange] = useState('24h')
+  const [trendRefresh, setTrendRefresh] = useState(0)
+  const activityTrendRequest = useRef(0)
   const [outputDestinations, setOutputDestinations] = useState([])
   const [entities, setEntities] = useState([])
   const [selectedEntity, setSelectedEntity] = useState(null)
@@ -314,6 +614,7 @@ function App() {
   const visibleDatasets = useMemo(() => datasets.filter(item => (datasetFilter === 'All' || item.status === datasetFilter) && `${item.name} ${item.id} ${item.source}`.toLowerCase().includes(datasetSearch.toLowerCase())), [datasets, datasetFilter, datasetSearch])
   const visibleRuns = useMemo(() => runs.filter(run => runFilter === 'All' || run.status === runFilter), [runs, runFilter])
   const visibleReviews = useMemo(() => reviews.filter(row => `${row.id} ${row.left} ${row.right} ${row.reason}`.toLowerCase().includes(reviewSearch.toLowerCase())), [reviews, reviewSearch])
+  const clusterEntities = useMemo(() => entities.filter(ent => (Number(ent.member_count) || 0) >= 2), [entities])
   const globalSearchResults = useMemo(() => {
     const query = globalSearch.trim().toLowerCase()
     if (!query) return []
@@ -446,9 +747,6 @@ function App() {
       dedupApi.getActivityFeed()
         .then(res => setActivityFeed(res.activities || []))
         .catch(() => setActivityFeed([]));
-      dedupApi.getActivityTrend(30)
-        .then(res => setActivityTrend(res.trend || []))
-        .catch(() => setActivityTrend([]))
       dedupApi.getOutputDestinations()
         .then(res => setOutputDestinations(res.destinations || []))
         .catch(() => setOutputDestinations([]))
@@ -486,6 +784,32 @@ function App() {
       setSelectedReview(null);
     }
   }
+  const loadActivityTrend = async () => {
+    const requestId = ++activityTrendRequest.current
+    const { days, interval } = activityRanges[trendRange]
+    setActivityTrendLoading(true)
+    setActivityTrendError('')
+    try {
+      const payload = await dedupApi.getActivityTrend(days, interval)
+      if (requestId !== activityTrendRequest.current) return
+      setActivityTrend(payload.trend || [])
+      setActivityTrendMeta({
+        total: Number(payload.total_processed) || 0,
+        average: Number(payload.average_per_interval) || 0,
+      })
+    } catch (error) {
+      if (requestId !== activityTrendRequest.current) return
+      setActivityTrend([])
+      setActivityTrendMeta(null)
+      setActivityTrendError(error.message || 'Failed to load activity trend')
+    } finally {
+      if (requestId === activityTrendRequest.current) setActivityTrendLoading(false)
+    }
+  }
+  useEffect(() => {
+    if (activePage !== 'dashboard') return
+    loadActivityTrend()
+  }, [activePage, trendRange, trendRefresh])
   useEffect(() => {
     loadLive()
     loadWorkspaceSettings()
@@ -515,8 +839,11 @@ function App() {
       setEntities(ents)
       setConflicts(conflictsRes.conflicts || [])
       setConflictsError(conflictsRes.error || '')
-      if (ents.length) {
-        selectEntity(ents[0])
+      const visible = ents.filter(ent => (Number(ent.member_count) || 0) >= 2)
+      if (visible.length) {
+        selectEntity(visible[0])
+      } else {
+        setSelectedEntity(null)
       }
     } catch (e) {
       flash(`Failed to load entities: ${e.message || e}`)
@@ -1057,20 +1384,19 @@ function App() {
       </div>
       <div className="dashboard-grid">
         <Card className="chart-card">
-          <div className="card-header"><div><h3>Processing activity</h3><p>Daily processed records from /api/activity/trend</p></div></div>
-          {(() => {
-            const active = activityTrend.filter(day => day.processed || day.runs || day.reviews)
-            const max = Math.max(...activityTrend.map(day => day.processed), 1)
-            if (!activityTrend.length || !active.length) {
-              return <div className="empty-state small-empty"><CircleAlert size={20}/><b>Activity trend unavailable</b><span>No processing activity recorded in the last 30 days.</span></div>
-            }
-            return <div className="activity-chart" role="img" aria-label="Daily processed records for the last 30 days">
-              {activityTrend.map(day => (
-                <span key={day.date} title={`${day.date}: ${day.processed} records · ${day.runs} runs · ${day.reviews} reviews`}
-                  style={{ height: `${Math.max((day.processed / max) * 100, 2)}%`, background: day.processed ? '#31a889' : '#e9edf4' }} />
-              ))}
+          <div className="card-header">
+            <div><h3>Processing activity</h3><p>{activityRanges[trendRange].label} · records from /api/activity/trend</p></div>
+            <div className="chart-legend">
+              <span><i/> Processed records</span>
+              <label className="chart-range"><span className="sr-only">Activity period</span><select value={trendRange} onChange={event => setTrendRange(event.target.value)}>{Object.entries(activityRanges).map(([key, range]) => <option key={key} value={key}>{range.label}</option>)}</select></label>
+              <button className="icon-button" aria-label="Refresh processing activity" disabled={activityTrendLoading} onClick={() => setTrendRefresh(tick => tick + 1)}><RefreshCw size={15}/></button>
             </div>
-          })()}
+          </div>
+          {activityTrendError ? <div className="empty-state small-empty"><CircleAlert size={20}/><b>Activity trend unavailable</b><span>{activityTrendError}. Use refresh to retry.</span></div>
+            : activityTrendLoading && !activityTrend.length ? <div className="empty-state small-empty"><RefreshCw size={20}/><b>Loading activity trend…</b><span>Reading /api/activity/trend</span></div>
+            : activityTrend.length ? <ActivityTrendChart points={activityTrend} interval={activityRanges[trendRange].interval}/>
+            : <div className="empty-state small-empty"><CircleAlert size={20}/><b>No activity recorded</b><span>No processing activity in the selected period.</span></div>}
+          <div className="chart-foot"><span><i className="legend-dot blue"/> Total processed <b>{activityTrendMeta ? activityTrendMeta.total.toLocaleString() : '—'}</b></span><span><i className="legend-dot pale"/> Average / {activityRanges[trendRange].interval === 'hour' ? 'hour' : 'day'} <b>{activityTrendMeta ? activityTrendMeta.average.toLocaleString() : '—'}</b></span></div>
         </Card>
         <Card className="distribution-card">
           <div className="card-header"><div><h3>Decision distribution</h3><p>{liveStats ? 'Current prediction decision counts' : 'Live prediction data required'}</p></div><button className="icon-button" aria-label="Open evaluation" onClick={() => navigate('analytics')}><ArrowRight size={16}/></button></div>
@@ -1596,6 +1922,7 @@ function App() {
                   })}
                 </div>
               </div>
+              
               <div className="selected-source">
                 <span className="file-type-icon">
                   <FileSpreadsheet size={17} />
@@ -2004,15 +2331,15 @@ function App() {
         }
       />
       <div className="review-kpis">
-        <div><span className="kpi-dot blue"/><div><b>{entities.length.toLocaleString()}</b><small>Resolved entities</small></div></div>
-        <div><span className="kpi-dot mint"/><div><b>{entities.reduce((acc, cur) => acc + (Number(cur.member_count) || 0), 0)}</b><small>Total clustered records</small></div></div>
+        <div><span className="kpi-dot blue"/><div><b>{clusterEntities.length.toLocaleString()}</b><small>Resolved entities (2+ member)</small></div></div>
+        <div><span className="kpi-dot mint"/><div><b>{clusterEntities.reduce((acc, cur) => acc + (Number(cur.member_count) || 0), 0)}</b><small>Total clustered records</small></div></div>
         <div><span className="kpi-dot amber"/><div><b>{conflicts.length.toLocaleString()}</b><small>Documented conflicts</small></div></div>
       </div>
       <div className="review-workspace">
         <Card className="review-list-card">
           <div className="review-tabs">
             <button className={entityTab === 'clusters' ? 'selected' : ''} onClick={() => setEntityTab('clusters')}>
-              Resolved entities <span>{entities.length}</span>
+              Resolved entities <span>{clusterEntities.length}</span>
             </button>
             <button className={entityTab === 'conflicts' ? 'selected' : ''} onClick={() => setEntityTab('conflicts')}>
               Conflicts <span>{conflicts.length}</span>
@@ -2041,7 +2368,7 @@ function App() {
           )}
           {entityTab === 'clusters' ? (
             <div className="pair-list">
-              {entities.map(ent => (
+              {clusterEntities.map(ent => (
                 <button
                   type="button"
                   key={ent.entity_id}
@@ -2062,6 +2389,13 @@ function App() {
                   </div>
                 </button>
               ))}
+              {entities.length > 0 && entities.filter(ent => (Number(ent.member_count) || 0) < 2).length > 0 && (
+                <div className="empty-state small-empty">
+                  <SearchX size={22}/>
+                  <b>Hanya menampilkan entity 2+ member</b>
+                  <span>{entities.filter(ent => (Number(ent.member_count) || 0) < 2).length} entity 1-member disembunyikan (hasil sampling smoke test 100 record). Jalankan pipeline tanpa --limit untuk menggabungkan semua record.</span>
+                </div>
+              )}
               {entities.length === 0 && (
                 <div className="empty-state small-empty">
                   <SearchX size={22}/>
@@ -2846,6 +3180,7 @@ function App() {
                 onClick={() => {
                   setWorkspaceSetting("theme", "light");
                   setDark(false);
+                  localStorage.setItem("theme", "light");
                 }}
               >
                 <div className="theme-thumb light-thumb">
@@ -2861,6 +3196,7 @@ function App() {
                 onClick={() => {
                   setWorkspaceSetting("theme", "dark");
                   setDark(true);
+                  localStorage.setItem("theme", "dark");
                 }}
               >
                 <div className="theme-thumb dark-thumb">

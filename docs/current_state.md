@@ -14,6 +14,7 @@ Dokumen ini menjadi catatan kondisi repository saat ini. Angka hasil pipeline la
 - Review queue utama: PostgreSQL `splink_data.review_queue_records`.
 - Persistensi review: `src/review_db.py`, dengan migration `docker/migrations/002_review_queue_records.sql`.
 - Persistensi output/job: `src/persist.py` dan migration `docker/migrations/003_create_export_targets.sql` serta `004_pipeline_persistence.sql`.
+- Supabase smoke sync: `scripts/sync_supabase_smoke.py` menulis batch kecil ke `public` Supabase; `scripts/run_pipeline.py --supabase` memakai jalur ini.
 - Jalur database: CLI melalui `src/db_source.py`, `src/db_export.py`, `src/job_run.py`, dan `src/db_refresh.py`.
 
 ## Snapshot artefak lokal (2026-11-17)
@@ -51,6 +52,7 @@ Clone bersih membutuhkan data/model yang sesuai sebelum menjalankan pipeline pen
 - `record_id`, `customer_id`, dan `entity_id` berbeda.
 - Raw value harus dipertahankan; standardisasi memakai kolom terpisah.
 - Retraining tidak otomatis terjadi setiap kali CSV baru masuk.
+- `scripts/sync_supabase_smoke.py` memakai model tersimpan; Splink memberi peringatan bahwa parameter `u` belum sepenuhnya terlatih, jadi skornya belum boleh dipakai sebagai metrik model.
 - Threshold, blocking coverage, akurasi, runtime, dan skala produksi belum boleh diklaim tanpa eksperimen yang dapat direproduksi.
 - Tidak ada autentikasi produksi, scheduler produksi, atau deployment produksi yang diverifikasi.
 
