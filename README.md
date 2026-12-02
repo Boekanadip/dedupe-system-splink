@@ -31,7 +31,11 @@ Sistem menemukan kemungkinan duplikasi customer melalui **probabilistic record l
 - Dependensi pada `requirements.txt`
 - Dataset CSV dengan minimal `record_id`, `first_name`, `last_name`
 - Docker hanya diperlukan untuk fitur PostgreSQL/database lokal. Analisis CSV/Supabase tidak wajib.
-- `.env` di root berisi `DEDUP_API_KEY` (lihat `.env.example`)
+- `.env` di root berisi konfigurasi backend dari `.env.example`; jangan commit file `.env`.
+- Supabase Auth/API perlu `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, dan UUID pengguna yang diizinkan pada `NEXUS_ALLOWED_USER_IDS` saat di-host.
+- Untuk development lokal, `NEXUS_LOCAL_DEV_AUTH=true` membolehkan request tanpa login hanya dari loopback; matikan untuk deployment.
+- Operasi Supabase oleh backend perlu `SUPABASE_DATABASE_URL` dan `SUPABASE_PASSWORD`.
+- Profil PostgreSQL perlu `NEXUS_CONNECTION_ENCRYPTION_KEY` dan host dalam `NEXUS_DATABASE_ALLOWED_HOSTS`.
 
 ### Instalasi
 
@@ -44,10 +48,13 @@ pip install -r requirements.txt
 ### Menjalankan React Dashboard (Nexus)
 
 ```powershell
-# Backend FastAPI (port 8000)
-.venv\Scripts\python.exe -m uvicorn api.app:app --host 0.0.0.0 --port 8000
+# Salin .env.example menjadi .env, lalu isi nilai konfigurasi yang diperlukan.
+Copy-Item .env.example .env
 
-# Frontend React (port 5174, proxy /api -> 8000)
+# Backend FastAPI (port 8000, hanya loopback untuk development lokal)
+.venv\Scripts\python.exe -m uvicorn api.app:app --host 127.0.0.1 --port 8000
+
+# Frontend React (port 5174, loopback only; proxy /api -> 8000)
 cd nexus-data-intelligence-live
 npm install
 npm run dev
@@ -57,8 +64,10 @@ Buka `http://localhost:5174`.
 
 **Catatan:**
 - Vite proxy meneruskan semua request `/api/*` dan `/health` ke `http://localhost:8000`.
-- Header `x-api-key` otomatis ditambahkan oleh Vite dari `DEDUP_API_KEY` di `.env`.
+- UI tidak meminta login. Dalam development lokal, backend mengizinkan loopback hanya bila `NEXUS_LOCAL_DEV_AUTH=true`; akses dari host lain tetap memerlukan bearer token Supabase dan allowlist UUID. Jangan aktifkan bypass lokal saat deployment.
 - Jika Supabase tidak dikonfigurasi, endpoint Supabase balas 503 — fitur lokal tetap jalan.
+- Persistensi review memerlukan migrasi `supabase/migrations/20260705000000_nexus_review_decision_audit.sql`.
+- Buat kunci Fernet untuk profil PostgreSQL dengan `.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` dan simpan hasilnya pada `NEXUS_CONNECTION_ENCRYPTION_KEY`.
 
 ### Menjalankan Streamlit
 
@@ -79,9 +88,9 @@ Buka `http://localhost:8501`. Gunakan `app.py` sebagai entrypoint.
 4. Hasil: dashboard menampilkan `stats`, `pairs`, `review queue`, `run history` secara otomatis.
 5. Buka **Model registry** → klik **Retrain** untuk latih ulang, atau pilih versi lama dan klik **Roll back**.
 6. Download hasil: klik ikon **Download** di Overview atau Processing.
-7. Simpan ke DB: `POST /api/save-outputs` (PostgreSQL lokal) atau via Supabase.
+7. Pilih output destination saat membuat job; hasil job disimpan sebagai artefak tersendiri, dan destination Supabase menulis pasangan ke `public.dedup_outputs`.
 
-> Hasil run baru **menimpa** hasil lama. Jika ingin simpan hasil lama, salin `outputs/splink_predictions.parquet` sebelum run baru.
+> Artefak hasil per job tersimpan di `outputs/jobs/<job-id>/`. File ringkasan `outputs/splink_predictions.parquet` tetap mencerminkan job terbaru.
 
 ---
 

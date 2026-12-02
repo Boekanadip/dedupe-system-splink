@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import pandas as pd
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 os.environ["DEDUP_API_KEY"] = "nexus-test-key"
@@ -17,16 +18,22 @@ import api.app as nexus_api
 
 
 def authorized_request():
-    return Request({
+    scope = {
         "type": "http",
         "method": "GET",
         "path": "/",
-        "headers": [(b"x-api-key", b"nexus-test-key")],
+        "headers": [],
         "query_string": b"",
         "scheme": "http",
         "server": ("testserver", 80),
         "client": ("testclient", 123),
-    })
+        "state": {
+            "authenticated_user": {
+                "id": "fc0a1279-2a54-48e9-8581-6a8cc79cc91e",
+            },
+        },
+    }
+    return Request(scope)
 
 
 def test_nexus_health_contract():
@@ -81,7 +88,7 @@ def test_nexus_review_decision_validation():
     assert error.value.status_code == 422
 
 
-def test_nexus_pair_requires_api_key():
+def test_nexus_pair_requires_authenticated_user():
     request = Request({
         "type": "http",
         "method": "GET",
@@ -97,7 +104,7 @@ def test_nexus_pair_requires_api_key():
     assert error.value.status_code == 401
 
 
-def test_nexus_pairs_and_search_require_api_key_and_search_literal_ids(monkeypatch):
+def test_nexus_pairs_and_search_require_authenticated_user_and_search_literal_ids(monkeypatch):
     unauthorized = Request({
         "type": "http",
         "method": "GET",
@@ -145,13 +152,112 @@ def test_nexus_pairs_and_search_require_api_key_and_search_literal_ids(monkeypat
     assert search["results"][0]["record_id_l"] == "rec.1"
 
 
+def test_nexus_api_rejects_shared_api_key():
+    response = TestClient(nexus_api.app).get(
+        "/api/reviews/summary",
+        headers={"X-API-Key": "nexus-test-key"},
+    )
+    assert response.status_code == 401
+
+
+def test_nexus_api_accepts_allowlisted_supabase_user(monkeypatch):
+    user_id = "fc0a1279-2a54-48e9-8581-6a8cc79cc91e"
+    monkeypatch.setenv("NEXUS_ALLOWED_USER_IDS", user_id)
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "test-publishable-key")
+    monkeypatch.setattr(
+        nexus_api,
+        "verify_supabase_access_token",
+        lambda token: {"id": user_id},
+    )
+    monkeypatch.setattr(
+        nexus_api,
+        "query_review_audit",
+        lambda sql, parameters=(): [{
+            "reviewed_today": 0,
+            "agreement_rate": None,
+            "total_decisions": 0,
+            "matches": 0,
+            "substantive_decisions": 0,
+            "last_reviewed_at": None,
+        }],
+    )
+
+    response = TestClient(nexus_api.app).get(
+        "/api/reviews/summary",
+        headers={"Authorization": "Bearer test-access-token"},
+    )
+    assert response.status_code == 200
+
+
+def test_nexus_api_rejects_supabase_user_outside_allowlist(monkeypatch):
+    monkeypatch.setenv(
+        "NEXUS_ALLOWED_USER_IDS",
+        "fc0a1279-2a54-48e9-8581-6a8cc79cc91e",
+    )
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "test-publishable-key")
+    monkeypatch.setattr(
+        nexus_api,
+        "verify_supabase_access_token",
+        lambda token: {"id": "c0b04c79-71d3-4f37-91af-bc3849fc311c"},
+    )
+
+    response = TestClient(nexus_api.app).get(
+        "/api/reviews/summary",
+        headers={"Authorization": "Bearer test-access-token"},
+    )
+    assert response.status_code == 403
+
+
+def test_nexus_api_fails_closed_without_supabase_credentials(monkeypatch):
+    monkeypatch.setenv(
+        "NEXUS_ALLOWED_USER_IDS",
+        "fc0a1279-2a54-48e9-8581-6a8cc79cc91e",
+    )
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_ANON_KEY", raising=False)
+
+    response = TestClient(nexus_api.app).get(
+        "/api/reviews/summary",
+        headers={"Authorization": "Bearer test-access-token"},
+    )
+    assert response.status_code == 503
+
+
+def test_nexus_local_development_auth_bypass_is_loopback_only(monkeypatch):
+    monkeypatch.setenv("NEXUS_LOCAL_DEV_AUTH", "true")
+    monkeypatch.delenv("NEXUS_ALLOWED_USER_IDS", raising=False)
+
+    local_client = TestClient(nexus_api.app, client=("127.0.0.1", 12345))
+    local_response = local_client.get("/api/jobs")
+    remote_client = TestClient(nexus_api.app, client=("192.0.2.10", 12345))
+    remote_response = remote_client.get("/api/jobs")
+
+    assert local_response.status_code == 200
+    assert remote_response.status_code == 401
+
+
+def test_nexus_local_development_auth_bypass_is_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("NEXUS_LOCAL_DEV_AUTH", raising=False)
+    monkeypatch.delenv("NEXUS_ALLOWED_USER_IDS", raising=False)
+
+    response = TestClient(
+        nexus_api.app,
+        client=("127.0.0.1", 12345),
+    ).get("/api/reviews/summary")
+
+    assert response.status_code == 401
+
+
 def test_nexus_activity_trend_aggregates_jobs_by_day(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     today = datetime.now(timezone.utc).date()
-    monkeypatch.setattr(nexus_api, "REVIEW_AUDIT_PATH", tmp_path / "reviews.csv")
     monkeypatch.setattr(nexus_api, "JOB_REGISTRY_PATH", tmp_path / "jobs.json")
     monkeypatch.setattr(nexus_api, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(nexus_api, "query_review_audit", lambda sql, parameters=(): [])
     (tmp_path / "incremental_history.jsonl").write_text(
         json.dumps({"timestamp": today.isoformat(), "rows": 8}) + "\n",
         encoding="utf-8",
@@ -182,7 +288,7 @@ def test_nexus_output_destinations_crud(tmp_path, monkeypatch):
     created = json.loads(nexus_api.create_output_destination({
         "name": "warehouse",
         "type": "supabase",
-        "config": {"table": "public.results"},
+        "config": {"table": "public.dedup_outputs"},
     }, authorized_request()).body)
     assert created["destination"]["id"] == "warehouse"
 
@@ -209,16 +315,352 @@ def test_nexus_output_destination_rejects_invalid_config(tmp_path, monkeypatch):
     assert error.value.status_code == 422
 
 
-def test_nexus_review_requires_reviewer_and_reason():
+def test_nexus_output_destination_rejects_unsupported_type():
+    with pytest.raises(HTTPException) as error:
+        nexus_api.create_output_destination(
+            {
+                "name": "External webhook",
+                "type": "webhook",
+                "config": {"url": "https://example.test/outputs"},
+            },
+            authorized_request(),
+        )
+
+    assert error.value.status_code == 422
+
+
+def test_nexus_create_job_rejects_unregistered_engine_before_lookup():
+    with pytest.raises(HTTPException) as error:
+        nexus_api.create_job(
+            authorized_request(),
+            {"dataset_id": "missing", "engine_id": "custom-engine"},
+        )
+
+    assert error.value.status_code == 422
+    assert "engine_id" in error.value.detail
+
+
+def test_nexus_create_job_rejects_unregistered_destination_before_lookup():
+    with pytest.raises(HTTPException) as error:
+        nexus_api.create_job(
+            authorized_request(),
+            {
+                "dataset_id": "missing",
+                "engine_id": "splink_duckdb",
+                "output_destination_id": "unregistered",
+            },
+        )
+
+    assert error.value.status_code == 422
+    assert "output_destination_id" in error.value.detail
+
+
+def test_nexus_local_job_output_is_saved_per_job(tmp_path, monkeypatch):
+    import pandas as pd
+
+    monkeypatch.setattr(nexus_api, "OUTPUT_DIR", tmp_path)
+    frame = pd.DataFrame([{
+        "record_id_l": "left-1",
+        "record_id_r": "right-1",
+        "match_probability": 0.9,
+        "decision": "MATCH",
+    }])
+
+    output = nexus_api.write_job_output(
+        frame,
+        "RUN-TEST-1",
+        {
+            "id": "local_parquet",
+            "name": "Local Parquet",
+            "type": "local",
+            "config": {},
+        },
+    )
+
+    assert output["destination_id"] == "local_parquet"
+    assert output["file"] == "jobs/RUN-TEST-1/splink_predictions.parquet"
+    assert pd.read_parquet(tmp_path / output["file"]).equals(frame)
+
+
+def test_nexus_supabase_job_output_persists_pair_rows(monkeypatch):
+    import pandas as pd
+    from contextlib import contextmanager
+
+    pair_id = "fc0a1279-2a54-48e9-8581-6a8cc79cc91e"
+    captured = {}
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, query, parameters=None):
+            captured["query"] = query
+            captured["parameters"] = parameters
+
+        def fetchone(self):
+            return (pair_id,)
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def cursor(self):
+            return FakeCursor()
+
+    @contextmanager
+    def fake_connection():
+        yield FakeConnection()
+
+    import api.db
+
+    monkeypatch.setattr(api.db, "get_supabase_connection", fake_connection)
+    count = nexus_api.persist_predictions_to_supabase(pd.DataFrame([{
+        "record_id_l": "left-1",
+        "record_id_r": "right-1",
+        "match_probability": 0.9,
+        "match_weight": 4.5,
+        "decision": "MATCH",
+    }]))
+
+    assert count == 1
+    assert "public.dedup_outputs" in captured["query"]
+    assert captured["parameters"] == (
+        "left-1", "right-1", 0.9, 4.5, "MATCH", nexus_api.read_model_version()
+    )
+
+
+def test_nexus_job_results_read_the_requested_job_artifact(tmp_path, monkeypatch):
+    import pandas as pd
+
+    output_dir = tmp_path / "outputs"
+    artifact_dir = output_dir / "jobs" / "RUN-TEST-1"
+    artifact_dir.mkdir(parents=True)
+    artifact = artifact_dir / "splink_predictions.parquet"
+    pd.DataFrame([{
+        "record_id_l": "job-left",
+        "record_id_r": "job-right",
+        "match_probability": 0.93,
+        "decision": "MATCH",
+    }]).to_parquet(artifact, index=False)
+    registry_path = tmp_path / "jobs.json"
+    registry_path.write_text(json.dumps({"jobs": [{
+        "id": "RUN-TEST-1",
+        "status": "Completed",
+        "output_file": "jobs/RUN-TEST-1/splink_predictions.parquet",
+    }]}), encoding="utf-8")
+    monkeypatch.setattr(nexus_api, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(nexus_api, "JOB_REGISTRY_PATH", registry_path)
+    monkeypatch.setattr(
+        nexus_api,
+        "get_predictions",
+        lambda: pytest.fail("job results must use their own persisted artifact"),
+    )
+
+    response = nexus_api.get_job_results(
+        "RUN-TEST-1",
+        authorized_request(),
+    )
+    body = json.loads(response.body)
+
+    assert body["pairs"][0]["record_id_l"] == "job-left"
+    assert body["pairs"][0]["record_id_r"] == "job-right"
+
+
+def test_nexus_database_connection_profile_encrypts_password_and_hides_secrets(
+    tmp_path, monkeypatch
+):
+    from cryptography.fernet import Fernet
+
+    profile_path = tmp_path / "connections.json"
+    monkeypatch.setattr(nexus_api, "CONNECTION_PROFILES_PATH", profile_path)
+    monkeypatch.setenv("NEXUS_DATABASE_ALLOWED_HOSTS", "db.example.test")
+    monkeypatch.setenv(
+        "NEXUS_CONNECTION_ENCRYPTION_KEY",
+        Fernet.generate_key().decode("ascii"),
+    )
+
+    response = nexus_api.create_database_connection(
+        {
+            "name": "Warehouse",
+            "host": "db.example.test",
+            "port": 5432,
+            "database": "analytics",
+            "username": "nexus",
+            "password": "do-not-store-plaintext",
+        },
+        authorized_request(),
+    )
+    saved = json.loads(response.body)["connection"]
+    serialized = profile_path.read_text(encoding="utf-8")
+
+    assert saved["name"] == "Warehouse"
+    assert saved["password_configured"] is True
+    assert "password" not in saved
+    assert "do-not-store-plaintext" not in serialized
+    assert "encrypted_password" in serialized
+
+
+def test_nexus_database_connection_rejects_host_outside_allowlist(monkeypatch):
+    monkeypatch.setenv("NEXUS_DATABASE_ALLOWED_HOSTS", "db.example.test")
+
+    with pytest.raises(HTTPException) as error:
+        nexus_api.create_database_connection(
+            {
+                "name": "Untrusted",
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "analytics",
+                "username": "nexus",
+                "password": "secret",
+            },
+            authorized_request(),
+        )
+
+    assert error.value.status_code == 422
+
+
+def test_nexus_database_connection_test_uses_decrypted_password_without_exposing_it(
+    tmp_path, monkeypatch
+):
+    from cryptography.fernet import Fernet
+
+    profile_path = tmp_path / "connections.json"
+    monkeypatch.setattr(nexus_api, "CONNECTION_PROFILES_PATH", profile_path)
+    monkeypatch.setenv("NEXUS_DATABASE_ALLOWED_HOSTS", "db.example.test")
+    monkeypatch.setenv(
+        "NEXUS_CONNECTION_ENCRYPTION_KEY",
+        Fernet.generate_key().decode("ascii"),
+    )
+    nexus_api.create_database_connection(
+        {
+            "name": "Warehouse",
+            "host": "db.example.test",
+            "port": 5432,
+            "database": "analytics",
+            "username": "nexus",
+            "password": "temporary-secret",
+        },
+        authorized_request(),
+    )
+    connections = json.loads(
+        nexus_api.list_database_connections(authorized_request()).body
+    )["connections"]
+    captured = {}
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, query):
+            captured["query"] = query
+
+        def fetchone(self):
+            return (1,)
+
+    class FakeConnection:
+        closed = False
+
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            self.closed = True
+
+    fake_connection = FakeConnection()
+
+    def fake_connect(**kwargs):
+        captured["kwargs"] = kwargs
+        return fake_connection
+
+    import psycopg2
+
+    monkeypatch.setattr(psycopg2, "connect", fake_connect)
+    tested = nexus_api.test_database_connection(
+        connections[0]["id"],
+        authorized_request(),
+    )
+    body = json.loads(tested.body)
+
+    assert body["status"] == "connected"
+    assert captured["query"] == "SELECT 1"
+    assert captured["kwargs"]["password"] == "temporary-secret"
+    assert fake_connection.closed is True
+    assert "temporary-secret" not in tested.body.decode("utf-8")
+
+
+def test_nexus_database_connection_creation_fails_closed_without_encryption_key(
+    monkeypatch,
+):
+    monkeypatch.setenv("NEXUS_DATABASE_ALLOWED_HOSTS", "db.example.test")
+    monkeypatch.delenv("NEXUS_CONNECTION_ENCRYPTION_KEY", raising=False)
+
+    with pytest.raises(HTTPException) as error:
+        nexus_api.create_database_connection(
+            {
+                "name": "Warehouse",
+                "host": "db.example.test",
+                "port": 5432,
+                "database": "analytics",
+                "username": "nexus",
+                "password": "temporary-secret",
+            },
+            authorized_request(),
+        )
+
+    assert error.value.status_code == 503
+
+
+def test_nexus_final_review_requires_reason():
     with pytest.raises(HTTPException) as error:
         nexus_api.pair_decision(
             "rec_053171",
             "rec_069559",
-            {"decision": "MATCH", "reviewer": ""},
+            {"decision": "MATCH"},
             authorized_request(),
             scope="full",
         )
     assert error.value.status_code == 422
+
+
+def test_nexus_review_uses_authenticated_user_as_reviewer(monkeypatch):
+    import pandas as pd
+
+    user_id = "fc0a1279-2a54-48e9-8581-6a8cc79cc91e"
+    monkeypatch.setattr(nexus_api, "get_predictions", lambda: pd.DataFrame([{
+        "record_id_l": "left-1",
+        "record_id_r": "right-1",
+        "match_probability": 0.91,
+        "decision": "REVIEW",
+    }]))
+    saved_records = []
+
+    def persist_review(record):
+        saved_records.append(record)
+        return {"created": True, "record": record, "pair_id": "pair-id"}
+
+    monkeypatch.setattr(nexus_api, "persist_review_decision_to_supabase", persist_review)
+    nexus_api.pair_decision(
+        "left-1",
+        "right-1",
+        {
+            "decision": "MATCH",
+            "reviewer": "spoofed-reviewer",
+            "reason": "Confirmed duplicate",
+            "request_id": "request-auth-reviewer",
+        },
+        authorized_request(),
+    )
+
+    assert saved_records[0]["reviewer"] == user_id
 
 
 def test_nexus_workspace_settings_are_validated_and_persisted(monkeypatch, tmp_path):
@@ -264,7 +706,7 @@ def test_nexus_workspace_settings_reject_invalid_or_secret_fields(payload):
     assert error.value.status_code == 422
 
 
-def test_nexus_bulk_review_uses_distinct_idempotency_keys_per_pair(monkeypatch, tmp_path):
+def test_nexus_bulk_review_uses_distinct_idempotency_keys_per_pair(monkeypatch):
     import pandas as pd
 
     pairs = pd.DataFrame([
@@ -281,9 +723,17 @@ def test_nexus_bulk_review_uses_distinct_idempotency_keys_per_pair(monkeypatch, 
             "decision": "REVIEW",
         },
     ])
-    audit_path = tmp_path / "reviews.csv"
     monkeypatch.setattr(nexus_api, "get_predictions", lambda: pairs)
-    monkeypatch.setattr(nexus_api, "REVIEW_AUDIT_PATH", audit_path)
+    persisted = {}
+
+    def persist_review(audit):
+        existing = persisted.get(audit["request_id"])
+        if existing:
+            return {"created": False, "record": existing, "pair_id": "pair-id"}
+        persisted[audit["request_id"]] = audit
+        return {"created": True, "record": audit, "pair_id": "pair-id"}
+
+    monkeypatch.setattr(nexus_api, "persist_review_decision_to_supabase", persist_review)
     payload = {
         "pair_ids": ["left-1__right-1", "left-2__right-2"],
         "decision": "MATCH",
@@ -298,11 +748,41 @@ def test_nexus_bulk_review_uses_distinct_idempotency_keys_per_pair(monkeypatch, 
     second = json.loads(
         nexus_api.bulk_pair_decisions(payload, authorized_request()).body
     )
-    audit_rows = audit_path.read_text(encoding="utf-8").splitlines()
 
     assert [item["status"] for item in first["results"]] == ["saved", "saved"]
     assert [item["status"] for item in second["results"]] == ["duplicate", "duplicate"]
-    assert len(audit_rows) == 3
+    assert len(persisted) == 2
+    assert len(set(persisted)) == 2
+
+
+def test_nexus_review_database_failure_is_not_reported_as_saved(monkeypatch, tmp_path):
+    import pandas as pd
+
+    monkeypatch.setattr(nexus_api, "get_predictions", lambda: pd.DataFrame([{
+        "record_id_l": "left-1",
+        "record_id_r": "right-1",
+        "match_probability": 0.91,
+        "decision": "REVIEW",
+    }]))
+    def fail_persist(audit):
+        raise HTTPException(status_code=503, detail="Review persistence is unavailable")
+
+    monkeypatch.setattr(nexus_api, "persist_review_decision_to_supabase", fail_persist)
+    with pytest.raises(HTTPException) as error:
+        nexus_api.pair_decision(
+            "left-1",
+            "right-1",
+            {
+                "decision": "MATCH",
+                "reviewer": "qa-reviewer",
+                "reason": "Confirmed duplicate",
+                "request_id": "request-1",
+            },
+            authorized_request(),
+        )
+
+    assert error.value.status_code == 503
+    assert not (tmp_path / "reviews.csv").exists()
 
 
 def test_nexus_run_requires_dataset_id():
@@ -316,7 +796,16 @@ def test_nexus_run_requires_dataset_id():
     assert error.value.status_code == 422
 
 
-def test_nexus_review_summary_contract():
+def test_nexus_review_summary_contract(monkeypatch):
+    summary_row = {
+        "reviewed_today": 0,
+        "agreement_rate": None,
+        "total_decisions": 0,
+        "matches": 0,
+        "substantive_decisions": 0,
+        "last_reviewed_at": None,
+    }
+    monkeypatch.setattr(nexus_api, "query_review_audit", lambda sql, parameters=(): [summary_row])
     summary = nexus_api.review_summary(authorized_request())
     body = json.loads(summary.body)
     assert "reviewed_today" in body
@@ -325,7 +814,13 @@ def test_nexus_review_summary_contract():
     assert "last_reviewed_at" in body
 
 
-def test_nexus_review_history_contract():
+def test_nexus_review_history_contract(monkeypatch):
+    def query(sql, parameters=()):
+        if "COUNT(*)" in sql:
+            return [{"total": 0}]
+        return []
+
+    monkeypatch.setattr(nexus_api, "query_review_audit", query)
     history = nexus_api.review_history(
         authorized_request(),
         page=1,
@@ -373,6 +868,44 @@ def test_nexus_create_job_does_not_run_repository_data_for_uploaded_dataset(monk
     assert error.value.status_code == 404
     assert "Dataset file not found on disk" in error.value.detail
     assert not job_registry_path.exists()
+
+
+def test_nexus_create_job_does_not_expose_internal_errors(monkeypatch, tmp_path, caplog):
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    (upload_dir / "customers.csv").write_text("record_id,first_name,last_name\n", encoding="utf-8")
+    dataset_registry_path = tmp_path / "dataset_registry.json"
+    dataset_registry_path.write_text(
+        json.dumps({"datasets": [{
+            "id": "DS-TEST",
+            "name": "customer upload",
+            "filename": "customers.csv",
+        }]}),
+        encoding="utf-8",
+    )
+    job_registry_path = tmp_path / "job_registry.json"
+    monkeypatch.setattr(nexus_api, "DATASET_UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(nexus_api, "DATASET_REGISTRY_PATH", dataset_registry_path)
+    monkeypatch.setattr(nexus_api, "JOB_REGISTRY_PATH", job_registry_path)
+    internal_error = "postgresql://private-user:private-password@private-host"
+
+    def fail_read_csv(*args, **kwargs):
+        raise RuntimeError(internal_error)
+
+    monkeypatch.setattr(nexus_api.pd, "read_csv", fail_read_csv)
+
+    with pytest.raises(HTTPException) as error:
+        nexus_api.create_job(
+            authorized_request(),
+            {"dataset_id": "DS-TEST"},
+        )
+
+    saved_job = json.loads(job_registry_path.read_text(encoding="utf-8"))["jobs"][0]
+    assert error.value.status_code == 500
+    assert internal_error not in error.value.detail
+    assert internal_error not in saved_job["error"]
+    assert internal_error not in caplog.text
+    assert saved_job["status"] == "Failed"
 
 
 def test_nexus_database_ingest_registers_only_valid_read_only_dataset(monkeypatch, tmp_path):

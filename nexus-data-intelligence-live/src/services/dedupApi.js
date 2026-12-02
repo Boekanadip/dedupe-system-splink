@@ -4,17 +4,19 @@
  * Empty VITE_API_BASE_URL means "use the Vite proxy": requests go to /api/*
  * on the dev server and Vite forwards them to http://localhost:8000.
  */
+import { getAccessToken } from './authSession'
+
 const BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
-const API_KEY = import.meta.env.VITE_DEDUP_API_KEY || ''
 
 function target(path) {
   return `${BASE}${path}`
 }
 
 async function apiRequest(path, options = {}) {
+  const accessToken = getAccessToken()
   const headers = {
     ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-    ...(API_KEY ? { 'x-api-key': API_KEY } : {}),
+    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
     ...options.headers,
   }
 

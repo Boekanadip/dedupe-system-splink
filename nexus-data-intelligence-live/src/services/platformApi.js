@@ -2,15 +2,16 @@
  * Thin API client boundary for the FastAPI integration.
  * The UI connects to FastAPI directly or via Vite proxy.
  */
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
-const API_KEY = import.meta.env.VITE_DEDUP_API_KEY || ''
+import { getAccessToken } from './authSession'
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
 export const isApiConfigured = Boolean(API_BASE_URL || true)
 
 export async function apiRequest(path, options = {}) {
+  const accessToken = getAccessToken()
   const headers = {
     ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-    ...(API_KEY ? { 'x-api-key': API_KEY } : {}),
+    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
     ...options.headers,
   }
 

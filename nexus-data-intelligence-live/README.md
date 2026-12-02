@@ -13,13 +13,9 @@
 ### 1. Backend Splink FastAPI harus berjalan dulu
 ```powershell
 cd C:\Users\User\Downloads\dedup-system-splink
-python -m uvicorn src.api:app --host 0.0.0.0 --port 8000
-# atau gunakan api/app.py jika ingin versi terbaru
+python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
 ```
-Tambahkan di `.env` backend agar CORS menerima dev server Vite jika proxy dilewati:
-```
-CORS_ALLOWED_ORIGINS=http://localhost:5174
-```
+Set `NEXUS_LOCAL_DEV_AUTH=true` di `.env` root untuk mengakses UI lokal tanpa layar login. Backend dan Vite dibind ke loopback agar bypass ini tidak terbuka ke jaringan; jangan aktifkan saat deployment.
 
 ### 2. Pastikan ada predictions
 Endpoint `/api/stats` hanya bekerja kalau `outputs/splink_predictions.parquet` sudah ada. Jalankan sekali:

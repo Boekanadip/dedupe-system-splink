@@ -1,0 +1,14 @@
+{
+  "destinations": [
+    {
+      "id": "External webhook",
+      "type": "webhook",
+      "name": "External webhook",
+      "config": {
+        "url": "https://example.test/outputs"
+      },
+      "enabled": true,
+      "builtin": false
+    }
+  ]
+}

@@ -2393,7 +2393,6 @@ function App() {
                 <div className="empty-state small-empty">
                   <SearchX size={22}/>
                   <b>Hanya menampilkan entity 2+ member</b>
-                  <span>{entities.filter(ent => (Number(ent.member_count) || 0) < 2).length} entity 1-member disembunyikan (hasil sampling smoke test 100 record). Jalankan pipeline tanpa --limit untuk menggabungkan semua record.</span>
                 </div>
               )}
               {entities.length === 0 && (
@@ -2661,35 +2660,75 @@ function App() {
       {modelVersions.length === 0
         ? <Card><div className="empty-state"><SearchX size={20}/><b>No model versions yet</b><span>Run the full pipeline to train your first model.</span></div></Card>
         : <>
-          <div style={{display:'flex',flexDirection:'column',gap:8}}>
-            {pagedVersions.map((v, idx) => (
-            <Card key={v.version} className={cx(v.version===activeVersion&&'model-card','version-row')}>
-              <div style={{display:'flex',alignItems:'center',gap:12}}>
-                <span style={{fontWeight:700,width:100}}>{v.version}</span>
-                <StatusPill value={v.complete ? 'Complete' : 'Incomplete'} style={{width:90}} />
-                <span style={{color:'var(--muted)',flex:1,fontSize:12}}>{new Date(v.created_at||0).toLocaleString('id-ID')}</span>
-                <span style={{width:80,fontSize:12,textAlign:'right'}}>{v.scope === 'full' ? 'Full' : 'Sample'}</span>
-                <span style={{width:100,fontSize:12,textAlign:'right'}}>{v.pairs_scored ? v.pairs_scored.toLocaleString() : '—'}</span>
-                {v.version !== activeVersion && (
-                  <button
-                    className="text-link"
-                    style={{marginLeft:20,fontSize:12}}
-                    onClick={async () => {
-                      try {
-                        await dedupApi.rollbackModel(v.version)
-                        flash(`Rolled back to ${v.version}.`)
-                        loadModelData()
-                      } catch (e) {
-                        flash(`Rollback failed: ${e.message || e}`)
-                      }
-                    }}
-                  >Roll back</button>
-                )}
-                {v.version === activeVersion && <span style={{marginLeft:20,fontSize:12,color:'var(--violet)'}}>● Current</span>}
+          <Card className="table-card model-versions-card">
+            <div className="table-toolbar">
+              <div className="table-heading">
+                <h3>Model versions</h3>
+                <p>Recorded versions and available rollback actions</p>
               </div>
-            </Card>
-            ))}
-          </div>
+            </div>
+            <Table
+              rowKey="version"
+              columns={[
+                {
+                  key: "version",
+                  label: "Version",
+                  render: (version) => (
+                    <span className="model-version-number">{version.version}</span>
+                  ),
+                },
+                {
+                  key: "complete",
+                  label: "Build status",
+                  render: (version) => (
+                    <StatusPill value={version.complete ? "Complete" : "Incomplete"} />
+                  ),
+                },
+                {
+                  key: "created_at",
+                  label: "Created",
+                  render: (version) =>
+                    new Date(version.created_at || 0).toLocaleString("id-ID"),
+                },
+                {
+                  key: "scope",
+                  label: "Scope",
+                  render: (version) => version.scope === "full" ? "Full" : "Sample",
+                },
+                {
+                  key: "pairs_scored",
+                  label: "Pairs scored",
+                  className: "numeric",
+                  render: (version) =>
+                    version.pairs_scored ? version.pairs_scored.toLocaleString() : "—",
+                },
+                {
+                  key: "action",
+                  label: "Action",
+                  render: (version) =>
+                    version.version === activeVersion ? (
+                      <span className="status-pill good">Current</span>
+                    ) : (
+                      <button
+                        className="text-link"
+                        onClick={async () => {
+                          try {
+                            await dedupApi.rollbackModel(version.version)
+                            flash(`Rolled back to ${version.version}.`)
+                            loadModelData()
+                          } catch (e) {
+                            flash(`Rollback failed: ${e.message || e}`)
+                          }
+                        }}
+                      >
+                        Roll back
+                      </button>
+                    ),
+                },
+              ]}
+              rows={pagedVersions}
+            />
+          </Card>
           {totalPages > 1 && <div className="table-footer">
             <span>Page {page} of {totalPages} · {modelVersions.length} versions</span>
             <div>
@@ -2711,39 +2750,41 @@ function App() {
       ['NON_MATCH', liveStats.non_matches, 'grey'],
     ] : []
     const evaluated = evaluation?.status === 'evaluated'
+    const evaluationPlaceholder = evaluation?.status === 'placeholder'
     const metricValue = value => evaluated && typeof value === 'number' ? value.toFixed(3) : 'Tidak tersedia'
-    const reviewRate = evaluated && typeof evaluation.review_rate === 'number'
-      ? evaluation.review_rate
-      : total ? liveStats.review / total : null
+    const reviewRate = evaluated && typeof evaluation.review_rate === 'number' ? evaluation.review_rate : null
     const evaluationDetail = evaluationError || (evaluation?.status === 'error' ? evaluation.detail : '')
     return <>
       <PageHeader title={meta[0]} subtitle={meta[1]} actions={<div className="date-control"><CalendarDays size={15}/> All available data</div>} />
-      <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Prediction counts are not evaluation metrics</b><p>Precision, recall, dan F1 dihitung dari gold label oleh endpoint /api/evaluation. Jumlah prediksi di halaman ini tetap berasal dari /api/stats.</p></div></div>
+      <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Evaluation metrics sementara dinonaktifkan</b><p>Prediction counts tetap tersedia di kartu Prediction decisions.</p></div></div>
       <div className="metrics-grid">
-        <MetricCard label="Precision" value={metricValue(evaluation?.precision)} change={evaluated ? `${evaluation.evaluation_samples} pasangan` : 'Belum dievaluasi'} caption={evaluated ? evaluation.gold_source : 'menunggu /api/evaluation'} icon={TargetIcon} tone="mint"/>
-        <MetricCard label="Recall" value={metricValue(evaluation?.recall)} change={evaluated ? `${evaluation.confusion_matrix?.fn || 0} false negative` : 'Belum dievaluasi'} caption={evaluated ? evaluation.prediction_source : 'menunggu /api/evaluation'} icon={Gauge} tone="blue"/>
-        <MetricCard label="F1 score" value={metricValue(evaluation?.f1)} change={evaluated ? 'dari gold label' : 'Belum dievaluasi'} caption={evaluated ? evaluation.prediction_source : 'menunggu /api/evaluation'} icon={Activity} tone="violet"/>
-        <MetricCard label="Review rate" value={reviewRate === null ? 'Tidak tersedia' : `${(reviewRate * 100).toFixed(1)}%`} change={evaluated ? 'dari evaluasi' : liveState === 'live' ? 'Live' : 'Unavailable'} caption={evaluated ? 'seluruh prediksi evaluasi' : 'live output share'} icon={ListChecks} tone="amber" trend="down"/>
+        <MetricCard label="Precision" value={metricValue(evaluation?.precision)} change={evaluated ? `${evaluation.evaluation_samples} pasangan` : 'Belum dievaluasi'} caption={evaluated ? evaluation.gold_source : 'menunggu'} icon={TargetIcon} tone="mint"/>
+        <MetricCard label="Recall" value={metricValue(evaluation?.recall)} change={evaluated ? `${evaluation.confusion_matrix?.fn || 0} false negative` : 'Belum dievaluasi'} caption={evaluated ? evaluation.prediction_source : 'menunggu '} icon={Gauge} tone="blue"/>
+        <MetricCard label="F1 score" value={metricValue(evaluation?.f1)} change={evaluated ? 'dari gold label' : 'Belum dievaluasi'} caption={evaluated ? evaluation.prediction_source : 'menunggu '} icon={Activity} tone="violet"/>
+        <MetricCard label="Review rate" value={reviewRate === null ? 'Tidak tersedia' : `${(reviewRate * 100).toFixed(1)}%`} change={evaluated ? 'dari evaluasi' : liveState === 'live' ? 'Live' : 'Unavailable'} caption={evaluated ? 'seluruh prediksi evaluasi' : 'output'} icon={ListChecks} tone="amber" trend="down"/>
       </div>
       <div className="analytics-grid">
         <Card className="chart-card">
-          <div className="card-header"><div><h3>Sweep threshold</h3><p>{evaluated ? `${evaluation.prediction_source} dibanding ${evaluation.gold_source}` : 'Menunggu hasil evaluasi'}</p></div><StatusPill value={evaluated ? 'Evaluated' : evaluation?.status || 'Unavailable'}/></div>
+          <div className="card-header"><div><h3>Evaluation trend</h3><p>{evaluated ? `${evaluation.prediction_source} dibanding ${evaluation.gold_source}` : evaluationPlaceholder ? 'Perbandingan sementara dinonaktifkan' : 'Menunggu hasil evaluasi'}</p></div><StatusPill value={evaluated ? 'Evaluated' : evaluationPlaceholder ? 'Placeholder' : evaluation?.status || 'Unavailable'}/></div>
           {evaluationLoading && <div className="empty-state small-empty"><span>Memuat evaluasi dari /api/evaluation...</span></div>}
           {!evaluationLoading && evaluationDetail && (
             <div className="empty-state small-empty"><SearchX size={20}/><b>Evaluasi gagal</b><span>{evaluationDetail}</span><Button onClick={loadEvaluation}>Coba lagi</Button></div>
           )}
-          {!evaluationLoading && !evaluationDetail && evaluated && evaluation.history?.length > 0 && (
-            <div className="quality-rows">{evaluation.history.map(item => <div key={item.threshold}><div><span>{item.label}</span><b>F1 {item.f1.toFixed(2)}</b></div><div className="quality-track"><i style={{width:`${item.f1 * 100}%`}}/></div></div>)}</div>
+          {!evaluationLoading && !evaluationDetail && evaluated && evaluation.version_trend?.length > 0 && (
+            <div className="quality-rows">{evaluation.version_trend.map(item => <div key={item.version}><div><span>{item.version}</span><b>Decision rates</b></div><div className="quality-track"><i style={{width:`${(item.decision_rates.MATCH || 0) * 100}%`}}/></div></div>)}</div>
           )}
-          {!evaluationLoading && !evaluationDetail && evaluated && !evaluation.history?.length && (
-            <div className="empty-state small-empty"><b>Tidak ada sweep threshold</b><span>Endpoint tidak mengembalikan riwayat threshold untuk evaluasi ini.</span></div>
+          {!evaluationLoading && !evaluationDetail && evaluationPlaceholder && (
+            <div className="empty-state small-empty"><b>Evaluation trend belum tersedia</b><span>Perbandingan sementara dinonaktifkan.</span></div>
+          )}
+          {!evaluationLoading && !evaluationDetail && evaluated && !evaluation.version_trend?.length && (
+            <div className="empty-state small-empty"><b>Tidak ada data trend evaluasi</b><span>Belum ada versi model yang tersimpan.</span></div>
           )}
         </Card>
         <Card className="quality-card">
           <div className="card-header"><div><h3>Prediction decisions</h3><p>Live Splink output counts, not quality scores</p></div></div>
           {total ? <div className="quality-rows">{counts.map(([label, count, color]) => <div key={label}><div><span>{label}</span><b>{count.toLocaleString()} · {((count / total) * 100).toFixed(1)}%</b></div><div className="quality-track"><i className={color} style={{width:`${(count / total) * 100}%`}}/></div></div>)}</div> : <div className="empty-state small-empty"><SearchX size={20}/><b>Prediction data unavailable</b><span>Connect to FastAPI to view current decision counts.</span></div>}
         </Card>
-        <Card className="evaluation-breakdown"><div className="card-header"><div><h3>Evaluation checklist</h3><p>Evidence required before trusting model metrics</p></div></div><div className="checklist-item"><CheckCircle2 size={16}/><div><b>Gold labels separated from silver labels</b><small>Use human-reviewed labels as the trusted evaluation reference.</small></div><StatusPill value="Required"/></div><div className="checklist-item"><AlertTriangle size={16}/><div><b>Disputed identity cases documented</b><small>Record known conflicts and adjudication decisions.</small></div><StatusPill value="Review"/></div><div className="checklist-item"><CircleDot size={16}/><div><b>Threshold documented</b><small>Sweep threshold tersedia dari /api/evaluation saat evaluasi berhasil.</small></div><StatusPill value={evaluated ? 'Tersedia' : 'Planned'}/></div></Card>
+        <Card className="evaluation-breakdown"><div className="card-header"><div><h3>Evaluation checklist</h3><p>Evidence required before trusting model metrics</p></div></div><div className="checklist-item"><CheckCircle2 size={16}/><div><b>Gold labels separated from silver labels</b><small>Use human-reviewed labels as the trusted evaluation reference.</small></div><StatusPill value="Required"/></div><div className="checklist-item"><AlertTriangle size={16}/><div><b>Disputed identity cases documented</b><small>Record known conflicts and adjudication decisions.</small></div><StatusPill value="Review"/></div><div className="checklist-item"><CircleDot size={16}/><div><b>Threshold documented</b><small>Evaluasi trend tersedia dari /api/evaluation saat evaluasi berhasil.</small></div><StatusPill value={evaluated ? 'Tersedia' : 'Planned'}/></div></Card>
       </div>
     </>
   }
@@ -3440,14 +3481,6 @@ function App() {
             </div>
             <ArrowUpRight size={14} />
           </div>
-          <div className="sidebar-user">
-            <span className="user-avatar">DA</span>
-            <div className="sidebar-user-copy">
-              <b>Data</b>
-              <small>Workspace admin</small>
-            </div>
-            <MoreHorizontal size={17} />
-          </div>
         </div>
       </aside>
 
@@ -3570,17 +3603,9 @@ function App() {
                 </div>
               )}
             </div>
-            <div className="top-user">
-              <span className="user-avatar small">DA</span>
-              <div>
-                <b>Data</b>
-                <small>Admin</small>
-              </div>
-              <ChevronDown size={13} />
-            </div>
           </div>
         </header>
-        <div className="content-area">
+        <div className={cx("content-area", `page-${activePage}`)}>
           {renderPage()}
           <footer className="app-footer">
             <span>© 2026 HyperData Intelligence</span>

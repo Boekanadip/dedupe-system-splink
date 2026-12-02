@@ -1,6 +1,9 @@
 """FastAPI application"""
 import json
+import ipaddress
+import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +21,8 @@ import io
 import hmac
 import threading
 import uuid
+import urllib.error
+import urllib.request
 from typing import Annotated
 from datetime import datetime, timedelta, timezone
 
@@ -36,22 +41,120 @@ from src.config import (
     OUTPUT_DIR,
     pipeline_locked,
     )
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="CRM Entity Resolution API")
+logger = logging.getLogger(__name__)
 
-API_KEY = os.environ.get("DEDUP_API_KEY", "").strip()
-API_KEY_REQUIRED = bool(API_KEY)
+def verify_supabase_access_token(access_token: str):
+    supabase_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+    publishable_key = (
+        os.environ.get("SUPABASE_PUBLISHABLE_KEY", "").strip()
+        or os.environ.get("SUPABASE_ANON_KEY", "").strip()
+    )
+    if not supabase_url or not publishable_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Supabase authentication is not configured",
+        )
+
+    auth_request = urllib.request.Request(
+        f"{supabase_url}/auth/v1/user",
+        headers={
+            "apikey": publishable_key,
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(auth_request, timeout=5) as response:
+            user = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if error.code in (400, 401, 403):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired bearer token",
+            ) from None
+        raise HTTPException(
+            status_code=503,
+            detail="Supabase authentication service is unavailable",
+        ) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Supabase authentication service is unavailable",
+        ) from error
+
+    if not isinstance(user, dict) or not isinstance(user.get("id"), str):
+        raise HTTPException(status_code=401, detail="Invalid Supabase user response")
+    return {"id": user["id"]}
+
+
+def authenticate_supabase_user(request):
+    authorization = request.headers.get("authorization", "")
+    scheme, separator, access_token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not separator or not access_token.strip():
+        raise HTTPException(status_code=401, detail="Bearer token required")
+
+    raw_allowlist = os.environ.get("NEXUS_ALLOWED_USER_IDS", "")
+    try:
+        allowed_user_ids = {
+            str(uuid.UUID(user_id.strip())).lower()
+            for user_id in raw_allowlist.split(",")
+            if user_id.strip()
+        }
+    except ValueError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="NEXUS_ALLOWED_USER_IDS must contain valid UUIDs",
+        ) from error
+    if not allowed_user_ids:
+        raise HTTPException(
+            status_code=503,
+            detail="NEXUS_ALLOWED_USER_IDS is not configured",
+        )
+
+    user = verify_supabase_access_token(access_token.strip())
+    user_id = str(user["id"]).lower()
+    if user_id not in allowed_user_ids:
+        raise HTTPException(status_code=403, detail="User is not authorized")
+    return {"id": user_id}
 
 
 def require_api_key(request):
-    if not API_KEY_REQUIRED:
-        raise HTTPException(
-            status_code=503,
-            detail="DEDUP_API_KEY is not configured",
+    user = getattr(request.state, "authenticated_user", None)
+    if user:
+        return user
+    return authenticate_supabase_user(request)
+
+
+PUBLIC_PATHS = {"/health", "/api/health"}
+
+
+@app.middleware("http")
+async def require_supabase_authentication(request, call_next):
+    if request.method == "OPTIONS" or request.url.path in PUBLIC_PATHS:
+        return await call_next(request)
+
+    client_host = request.client.host if request.client else ""
+    if (
+        os.environ.get("NEXUS_LOCAL_DEV_AUTH", "").strip().lower() == "true"
+        and _is_loopback_database_host(client_host)
+    ):
+        request.state.authenticated_user = {"id": "local-development"}
+        return await call_next(request)
+
+    try:
+        request.state.authenticated_user = await run_in_threadpool(
+            authenticate_supabase_user,
+            request,
         )
-    supplied = request.headers.get("x-api-key", "")
-    if not hmac.compare_digest(supplied, API_KEY):
-        raise HTTPException(status_code=401, detail="missing or invalid X-API-Key")
+    except HTTPException as error:
+        return JSONResponse(
+            status_code=error.status_code,
+            content={"detail": error.detail},
+        )
+    return await call_next(request)
 
 # CORS — batasi ke origin UI yang dikenal (bukan wildcard)
 ALLOWED_ORIGINS = [
@@ -71,8 +174,6 @@ app.add_middleware(
 PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.parquet"
 EVALUATION_PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.csv"
 MODEL_PATH = PROJECT_ROOT / "models" / "latest.json"
-REVIEW_AUDIT_PATH = PROJECT_ROOT / "data" / "labels" / "nexus_review_decisions.csv"
-REVIEW_AUDIT_LOCK = threading.RLock()
 DATASET_UPLOAD_DIR = PROJECT_ROOT / "data" / "uploads"
 DATASET_REGISTRY_PATH = PROJECT_ROOT / "data" / "dataset_registry.json"
 DATASET_REGISTRY_LOCK = threading.RLock()
@@ -81,6 +182,8 @@ WORKSPACE_SETTINGS_PATH = PROJECT_ROOT / "data" / "workspace_settings.json"
 WORKSPACE_SETTINGS_LOCK = threading.RLock()
 OUTPUT_DESTINATIONS_PATH = PROJECT_ROOT / "data" / "output_destinations.json"
 OUTPUT_DESTINATIONS_LOCK = threading.RLock()
+CONNECTION_PROFILES_PATH = PROJECT_ROOT / "data" / "connection_profiles.json"
+CONNECTION_PROFILES_LOCK = threading.RLock()
 DEFAULT_OUTPUT_DESTINATIONS = [
     {
         "id": "local_parquet",
@@ -99,7 +202,15 @@ DEFAULT_OUTPUT_DESTINATIONS = [
         "builtin": True,
     },
 ]
-OUTPUT_DESTINATION_TYPES = {"supabase", "s3", "webhook"}
+OUTPUT_DESTINATION_TYPES = {"supabase"}
+SUPPORTED_ENGINES = {
+    "splink_duckdb": {
+        "id": "splink_duckdb",
+        "name": "Splink with DuckDB",
+        "version": "5.0.0",
+        "enabled": True,
+    },
+}
 DEFAULT_WORKSPACE_SETTINGS = {
     "workspace_name": "HyperData Intelligence",
     "timezone": "Asia/Jakarta",
@@ -140,96 +251,204 @@ def clean_pair_probability(value):
     return None
 
 
-def append_review_audit(record):
-    REVIEW_AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    existing = []
-    if REVIEW_AUDIT_PATH.exists():
-        import csv
-        with REVIEW_AUDIT_PATH.open("r", encoding="utf-8", newline="") as fh:
-            existing = list(csv.DictReader(fh))
-        for row in existing:
-            if row.get("request_id") == record["request_id"]:
-                return {"created": False, "record": row}
-
-    import csv
-    fieldnames = [
-        "request_id", "record_id_l", "record_id_r", "decision", "reviewer",
-        "reason", "scope", "match_probability", "model_version", "created_at",
-    ]
-    write_header = not REVIEW_AUDIT_PATH.exists()
-    with REVIEW_AUDIT_PATH.open("a", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames)
-        if write_header:
-            writer.writeheader()
-        writer.writerow(record)
-    return {"created": True, "record": record}
+REVIEW_AUDIT_COLUMNS = (
+    "request_id",
+    "pair_id",
+    "record_id_l",
+    "record_id_r",
+    "decision",
+    "reviewer",
+    "reason",
+    "scope",
+    "match_probability",
+    "model_version",
+    "created_at",
+)
 
 
-def sync_review_decision_to_supabase(record_id_l: str, record_id_r: str, decision: str, reviewer: str, reason: str):
-    """Sync manual review decision to Supabase review_queue_records and dedup_outputs."""
+def _ensure_pair_in_dedup_outputs(conn, record_id_l, record_id_r):
+    """Pastikan pasangan ada di public.dedup_outputs, sisipkan jika belum ada."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT pair_id FROM public.dedup_outputs
+            WHERE (record_id_l = %s AND record_id_r = %s)
+               OR (record_id_l = %s AND record_id_r = %s)
+            LIMIT 1
+            """,
+            (record_id_l, record_id_r, record_id_r, record_id_l),
+        )
+        row = cur.fetchone()
+        if row:
+            return row[0]
+        # decision NOT NULL + CHECK (MATCH/REVIEW/NON_MATCH); pakai REVIEW sebagai placeholder
+        cur.execute(
+            """
+            INSERT INTO public.dedup_outputs
+                (record_id_l, record_id_r, match_probability, match_weight, decision, model_version)
+            VALUES (%s, %s, NULL, NULL, 'REVIEW', NULL)
+            RETURNING pair_id
+            """,
+            (record_id_l, record_id_r),
+        )
+        return cur.fetchone()[0]
+
+
+def persist_review_decision_to_supabase(record):
+    """Persist the review audit and current pair decision in one transaction."""
     try:
         from api.db import get_supabase_connection
-        # Map decision UI/Splink ke check constraint status review_queue_records:
-        # CHECK ((status = ANY (ARRAY['PENDING', 'APPROVED_MATCH', 'REJECTED_MATCH', 'DEFERRED'])))
-        status_map = {
-            "MATCH": "APPROVED_MATCH",
-            "NON_MATCH": "REJECTED_MATCH",
-            "REVIEW": "DEFERRED",
-        }
-        queue_status = status_map.get(decision, "DEFERRED")
 
         with get_supabase_connection() as conn:
-            with conn.cursor() as cur:
-                # 1. Cari pair_id di dedup_outputs
-                cur.execute(
-                    """
-                    SELECT pair_id FROM public.dedup_outputs
-                    WHERE (record_id_l = %s AND record_id_r = %s)
-                       OR (record_id_l = %s AND record_id_r = %s)
-                    LIMIT 1
-                    """,
-                    (record_id_l, record_id_r, record_id_r, record_id_l),
-                )
-                row = cur.fetchone()
-                if not row:
-                    return {"synced": False, "reason": "pair_not_in_supabase"}
-                pair_id = row[0]
+            with conn:
+                with conn.cursor() as cur:
+                    pair_id = _ensure_pair_in_dedup_outputs(conn, record["record_id_l"], record["record_id_r"])
 
-                # 2. Update decision di dedup_outputs (MATCH, REVIEW, NON_MATCH)
-                cur.execute(
-                    """
-                    UPDATE public.dedup_outputs
-                    SET decision = %s
-                    WHERE pair_id = %s
-                    """,
-                    (decision, pair_id),
-                )
+                    cur.execute(
+                        """
+                        INSERT INTO public.nexus_review_decision_audit
+                            (request_id, pair_id, record_id_l, record_id_r,
+                             decision, reviewer, reason, scope,
+                             match_probability, model_version)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (request_id) DO NOTHING
+                        RETURNING request_id
+                        """,
+                        (
+                            record["request_id"],
+                            pair_id,
+                            record["record_id_l"],
+                            record["record_id_r"],
+                            record["decision"],
+                            record["reviewer"],
+                            record["reason"],
+                            record["scope"],
+                            record["match_probability"],
+                            record["model_version"],
+                        ),
+                    )
+                    created = cur.fetchone() is not None
+                    cur.execute(
+                        """
+                        SELECT request_id, pair_id, record_id_l, record_id_r,
+                               decision, reviewer, reason, scope,
+                               match_probability, model_version, created_at
+                        FROM public.nexus_review_decision_audit
+                        WHERE request_id = %s
+                        """,
+                        (record["request_id"],),
+                    )
+                    audit_row = cur.fetchone()
+                    if not audit_row:
+                        raise RuntimeError("Review audit insert could not be read back")
 
-                # 3. Update atau insert di review_queue_records
-                cur.execute(
-                    """
-                    UPDATE public.review_queue_records
-                    SET status = %s,
-                        reviewer = %s,
-                        review_reason = %s,
-                        reviewed_at = NOW()
-                    WHERE pair_id = %s
-                    """,
-                    (queue_status, reviewer, reason, pair_id),
-                )
-                if cur.rowcount == 0:
+                    persisted_record = dict(zip(REVIEW_AUDIT_COLUMNS, audit_row))
+                    persisted_record["pair_id"] = str(persisted_record["pair_id"])
+                    if hasattr(persisted_record["created_at"], "isoformat"):
+                        persisted_record["created_at"] = persisted_record["created_at"].isoformat()
+
+                    if not created:
+                        existing_identity = (
+                            persisted_record["pair_id"],
+                            persisted_record["record_id_l"],
+                            persisted_record["record_id_r"],
+                            persisted_record["decision"],
+                            persisted_record["reviewer"],
+                            persisted_record["reason"],
+                            persisted_record["scope"],
+                        )
+                        requested_identity = (
+                            str(pair_id),
+                            record["record_id_l"],
+                            record["record_id_r"],
+                            record["decision"],
+                            record["reviewer"],
+                            record["reason"],
+                            record["scope"],
+                        )
+                        if existing_identity != requested_identity:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="request_id was already used for a different review",
+                            )
+                        return {
+                            "created": False,
+                            "record": persisted_record,
+                            "pair_id": str(pair_id),
+                        }
+
+                    queue_status = {
+                        "MATCH": "APPROVED_MATCH",
+                        "NON_MATCH": "REJECTED_MATCH",
+                        "REVIEW": "DEFERRED",
+                    }[record["decision"]]
+                    cur.execute(
+                        """
+                        UPDATE public.dedup_outputs
+                        SET decision = %s
+                        WHERE pair_id = %s
+                        """,
+                        (record["decision"], pair_id),
+                    )
                     cur.execute(
                         """
                         INSERT INTO public.review_queue_records
-                        (review_id, pair_id, status, reviewer, review_reason, reviewed_at, created_at)
+                            (review_id, pair_id, status, reviewer, review_reason,
+                             reviewed_at, created_at)
                         VALUES (gen_random_uuid(), %s, %s, %s, %s, NOW(), NOW())
+                        ON CONFLICT (pair_id) DO UPDATE
+                        SET status = EXCLUDED.status,
+                            reviewer = EXCLUDED.reviewer,
+                            review_reason = EXCLUDED.review_reason,
+                            reviewed_at = EXCLUDED.reviewed_at
                         """,
-                        (pair_id, queue_status, reviewer, reason),
+                        (
+                            pair_id,
+                            queue_status,
+                            record["reviewer"],
+                            record["reason"],
+                        ),
                     )
-                conn.commit()
-                return {"synced": True, "pair_id": str(pair_id), "status": queue_status}
-    except Exception as exc:
-        return {"synced": False, "error": str(exc)}
+
+        return {
+            "created": True,
+            "record": persisted_record,
+            "pair_id": str(pair_id),
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Review persistence is unavailable",
+        ) from error
+
+
+def query_review_audit(sql, parameters=()):
+    try:
+        from api.db import get_supabase_connection
+
+        with get_supabase_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, parameters)
+                columns = [column[0] for column in cur.description]
+                rows = cur.fetchall()
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Review audit storage is unavailable",
+        ) from error
+
+    records = []
+    for row in rows:
+        record = dict(zip(columns, row))
+        for key, value in record.items():
+            if hasattr(value, "isoformat"):
+                record[key] = value.isoformat()
+            elif isinstance(value, uuid.UUID):
+                record[key] = str(value)
+        records.append(record)
+    return records
 
 
 def read_job_registry():
@@ -319,6 +538,143 @@ def write_output_destinations(destinations):
             raise HTTPException(status_code=500, detail="Output destinations could not be saved") from exc
 
 
+def read_connection_profiles():
+    with CONNECTION_PROFILES_LOCK:
+        if not CONNECTION_PROFILES_PATH.exists():
+            return []
+        try:
+            data = json.loads(CONNECTION_PROFILES_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            raise HTTPException(status_code=500, detail="Database connection profiles could not be read") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("connections"), list):
+            raise HTTPException(status_code=500, detail="Database connection profiles have an invalid format")
+        return data["connections"]
+
+
+def write_connection_profiles(connections):
+    with CONNECTION_PROFILES_LOCK:
+        temporary_path = CONNECTION_PROFILES_PATH.with_name(
+            f".{CONNECTION_PROFILES_PATH.name}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            CONNECTION_PROFILES_PATH.parent.mkdir(parents=True, exist_ok=True)
+            temporary_path.write_text(
+                json.dumps({"connections": connections}, indent=2),
+                encoding="utf-8",
+            )
+            temporary_path.replace(CONNECTION_PROFILES_PATH)
+        except OSError as exc:
+            temporary_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail="Database connection profiles could not be saved") from exc
+
+
+def normalize_database_host(value):
+    if not isinstance(value, str):
+        raise ValueError("host must be a hostname or IP address")
+    host = value.strip().rstrip(".").lower()
+    if not host or len(host) > 253 or any(char.isspace() for char in host) or any(
+        char in host for char in "/\\@?#%"
+    ):
+        raise ValueError("host must be a valid hostname or IP address")
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        try:
+            ascii_host = host.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ValueError("host must be a valid hostname or IP address") from exc
+        label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+        if not re.fullmatch(rf"{label}(?:\.{label})*", ascii_host):
+            raise ValueError("host must be a valid hostname or IP address")
+        return ascii_host
+
+
+def allowed_database_hosts():
+    raw_hosts = os.environ.get("NEXUS_DATABASE_ALLOWED_HOSTS", "")
+    try:
+        return {
+            normalize_database_host(host)
+            for host in raw_hosts.split(",")
+            if host.strip()
+        }
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="NEXUS_DATABASE_ALLOWED_HOSTS contains an invalid host",
+        ) from exc
+
+
+def connection_encryption():
+    from cryptography.fernet import Fernet
+
+    raw_key = os.environ.get("NEXUS_CONNECTION_ENCRYPTION_KEY", "").strip()
+    if not raw_key:
+        raise HTTPException(
+            status_code=503,
+            detail="NEXUS_CONNECTION_ENCRYPTION_KEY is not configured",
+        )
+    try:
+        return Fernet(raw_key.encode("ascii"))
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="NEXUS_CONNECTION_ENCRYPTION_KEY is invalid",
+        ) from exc
+
+
+def validate_connection_profile(data):
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=422, detail="Connection profile must be an object")
+    allowed_fields = {"name", "host", "port", "database", "username", "password"}
+    if set(data) - allowed_fields:
+        raise HTTPException(status_code=422, detail="Connection profile contains unsupported fields")
+
+    values = {}
+    for field, limit in (("name", 100), ("database", 128), ("username", 128)):
+        value = data.get(field)
+        if not isinstance(value, str) or not value.strip() or len(value.strip()) > limit:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{field} must be a non-empty string of at most {limit} characters",
+            )
+        if "\x00" in value:
+            raise HTTPException(status_code=422, detail=f"{field} contains an invalid character")
+        values[field] = value.strip()
+
+    try:
+        host = normalize_database_host(data.get("host"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    hosts = allowed_database_hosts()
+    if not hosts:
+        raise HTTPException(
+            status_code=503,
+            detail="NEXUS_DATABASE_ALLOWED_HOSTS is not configured",
+        )
+    if host not in hosts:
+        raise HTTPException(status_code=422, detail="Database host is not allowlisted")
+
+    port = data.get("port")
+    if isinstance(port, str) and port.isdecimal():
+        port = int(port)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise HTTPException(status_code=422, detail="port must be an integer from 1 to 65535")
+
+    password = data.get("password")
+    if not isinstance(password, str) or not password or len(password) > 4096 or "\x00" in password:
+        raise HTTPException(status_code=422, detail="password must be a non-empty string of at most 4096 characters")
+
+    values.update({"host": host, "port": port, "password": password})
+    return values
+
+
+def public_connection_profile(profile):
+    return {
+        key: profile[key]
+        for key in ("id", "name", "host", "port", "database", "username")
+    } | {"password_configured": bool(profile.get("encrypted_password"))}
+
+
 def register_dataset(dataset):
     with DATASET_REGISTRY_LOCK:
         registry = read_dataset_registry()
@@ -361,13 +717,11 @@ def validate_dataset_frame(frame):
             detail=f"Dataset is missing required columns: {', '.join(missing_columns)}",
         )
     
-    # Clean up empty strings or NaNs if possible
     frame = frame.dropna(subset=["record_id"])
     frame = frame[frame["record_id"].astype("string").str.strip() != ""]
     if frame.empty:
         raise HTTPException(status_code=422, detail="Dataset contains missing record_id values")
     
-    # Check for duplicates
     record_ids = frame["record_id"].astype("string").str.strip()
     if record_ids.duplicated().any():
         raise HTTPException(status_code=422, detail="Dataset contains duplicate record_id values")
@@ -602,18 +956,18 @@ def pair_decision(
     id2: str,
     data: dict,
     request: Request,
-    scope: str = Query("full", pattern="^(sample|full)$"),
+    scope: str = "full",
 ):
     """Persist a human review decision for a prediction pair."""
-    require_api_key(request)
+    authenticated_user = require_api_key(request)
 
     decision = str(data.get("decision", "")).upper()
     if decision not in {"MATCH", "NON_MATCH", "REVIEW"}:
         raise HTTPException(status_code=422, detail="decision must be MATCH, NON_MATCH, or REVIEW")
-    reviewer = str(data.get("reviewer", "")).strip()
+    if scope not in {"sample", "full"}:
+        raise HTTPException(status_code=422, detail="scope must be sample or full")
+    reviewer = authenticated_user["id"]
     reason = str(data.get("reason", "")).strip()
-    if not reviewer:
-        raise HTTPException(status_code=422, detail="reviewer is required")
     if decision != "REVIEW" and not reason:
         raise HTTPException(status_code=422, detail="reason is required for MATCH or NON_MATCH")
     request_id = str(data.get("request_id") or uuid.uuid4())
@@ -651,16 +1005,7 @@ def pair_decision(
         "model_version": read_model_version(),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    with REVIEW_AUDIT_LOCK:
-        audit_result = append_review_audit(audit)
-
-    supabase_sync = sync_review_decision_to_supabase(
-        audit["record_id_l"],
-        audit["record_id_r"],
-        decision,
-        reviewer,
-        reason,
-    )
+    audit_result = persist_review_decision_to_supabase(audit)
 
     return JSONResponse({
         "status": "saved" if audit_result["created"] else "duplicate",
@@ -669,8 +1014,8 @@ def pair_decision(
         "decision": decision,
         "scope": scope,
         "request_id": request_id,
-        "supabase_sync": supabase_sync,
-        "audit": audit_result["record"] if not audit_result["created"] else audit,
+        "supabase_sync": {"synced": True, "pair_id": audit_result["pair_id"]},
+        "audit": audit_result["record"],
     })
 
 
@@ -679,7 +1024,6 @@ def bulk_pair_decisions(data: dict, request: Request):
     require_api_key(request)
     pair_ids = data.get("pair_ids") or []
     decision = str(data.get("decision", "")).upper()
-    reviewer = str(data.get("reviewer", "")).strip()
     reason = str(data.get("reason", "")).strip()
     if not isinstance(pair_ids, list) or not pair_ids:
         raise HTTPException(status_code=422, detail="pair_ids must be a non-empty list")
@@ -687,50 +1031,54 @@ def bulk_pair_decisions(data: dict, request: Request):
         raise HTTPException(status_code=422, detail="pair_ids cannot exceed 100")
     if decision not in {"MATCH", "NON_MATCH", "REVIEW"}:
         raise HTTPException(status_code=422, detail="decision must be MATCH, NON_MATCH, or REVIEW")
-    if not reviewer:
-        raise HTTPException(status_code=422, detail="reviewer is required")
     if decision != "REVIEW" and not reason:
         raise HTTPException(status_code=422, detail="reason is required for MATCH or NON_MATCH")
 
     results = []
     base_request_id = str(data.get("request_id") or uuid.uuid4())
-    with REVIEW_AUDIT_LOCK:
-        for pair_id in pair_ids:
-            left, separator, right = str(pair_id).partition("__")
-            if not separator:
-                results.append({"pair_id": pair_id, "status": "invalid"})
-                continue
-            try:
-                pair_request_id = str(uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    f"{base_request_id}:{pair_id}",
-                ))
-                result = pair_decision(left, right, {
-                    "decision": decision,
-                    "reviewer": reviewer,
-                    "reason": reason,
-                    "request_id": pair_request_id,
-                }, request, scope="full")
-                payload = __import__("json").loads(result.body)
-                results.append({"pair_id": pair_id, "status": payload["status"]})
-            except HTTPException as exc:
-                results.append({"pair_id": pair_id, "status": "error", "detail": exc.detail})
+    for pair_id in pair_ids:
+        left, separator, right = str(pair_id).partition("__")
+        if not separator:
+            results.append({"pair_id": pair_id, "status": "invalid"})
+            continue
+        try:
+            pair_request_id = str(uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"{base_request_id}:{pair_id}",
+            ))
+            result = pair_decision(left, right, {
+                "decision": decision,
+                "reviewer": "",
+                "reason": reason,
+                "request_id": pair_request_id,
+            }, request, scope="full")
+            payload = json.loads(result.body)
+            results.append({"pair_id": pair_id, "status": payload["status"]})
+        except HTTPException as exc:
+            results.append({"pair_id": pair_id, "status": "error", "detail": exc.detail})
     return JSONResponse({"status": "completed", "total": len(results), "results": results})
 
 
 @app.get("/api/reviews/history")
 def review_history(request: Request, page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=100)):
     require_api_key(request)
-    if not REVIEW_AUDIT_PATH.exists():
-        return JSONResponse({"items": [], "total": 0, "page": page, "per_page": per_page})
-    import csv
-    with REVIEW_AUDIT_PATH.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    rows.reverse()
     start = (page - 1) * per_page
+    total = query_review_audit(
+        "SELECT COUNT(*) AS total FROM public.nexus_review_decision_audit"
+    )[0]["total"]
+    rows = query_review_audit(
+        """
+        SELECT request_id, pair_id, record_id_l, record_id_r, decision,
+               reviewer, reason, scope, match_probability, model_version, created_at
+        FROM public.nexus_review_decision_audit
+        ORDER BY created_at DESC, audit_id DESC
+        LIMIT %s OFFSET %s
+        """,
+        (per_page, start),
+    )
     return JSONResponse({
-        "items": rows[start:start + per_page],
-        "total": len(rows),
+        "items": rows,
+        "total": total,
         "page": page,
         "per_page": per_page,
     })
@@ -739,30 +1087,36 @@ def review_history(request: Request, page: int = Query(1, ge=1), per_page: int =
 @app.get("/api/reviews/summary")
 def review_summary(request: Request):
     require_api_key(request)
-    if not REVIEW_AUDIT_PATH.exists():
-        return JSONResponse({
-            "reviewed_today": 0,
-            "agreement_rate": None,
-            "total_decisions": 0,
-            "last_reviewed_at": None,
-        })
-    import csv
-    with REVIEW_AUDIT_PATH.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    today = datetime.now(timezone.utc).date().isoformat()
-    reviewed_today = sum(
-        1 for row in rows
-        if str(row.get("created_at", "")).startswith(today)
+    utc_today = datetime.now(timezone.utc).replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
     )
-    substantive = [row for row in rows if row.get("decision") in {"MATCH", "NON_MATCH"}]
-    matches = sum(1 for row in substantive if row.get("decision") == "MATCH")
-    agreement_rate = (matches / len(substantive)) if substantive else None
-    timestamps = [row.get("created_at") for row in rows if row.get("created_at")]
+    summary = query_review_audit(
+        """
+        SELECT COUNT(*) AS total_decisions,
+               COUNT(*) FILTER (WHERE created_at >= %s) AS reviewed_today,
+               COUNT(*) FILTER (WHERE decision = 'MATCH') AS matches,
+               COUNT(*) FILTER (
+                   WHERE decision IN ('MATCH', 'NON_MATCH')
+               ) AS substantive_decisions,
+               MAX(created_at) AS last_reviewed_at
+        FROM public.nexus_review_decision_audit
+        """,
+        (utc_today,),
+    )[0]
+    substantive = summary["substantive_decisions"]
+    agreement_rate = (
+        summary["matches"] / substantive
+        if substantive
+        else None
+    )
     return JSONResponse({
-        "reviewed_today": reviewed_today,
+        "reviewed_today": summary["reviewed_today"],
         "agreement_rate": agreement_rate,
-        "total_decisions": len(rows),
-        "last_reviewed_at": max(timestamps) if timestamps else None,
+        "total_decisions": summary["total_decisions"],
+        "last_reviewed_at": summary["last_reviewed_at"],
     })
 
 
@@ -807,8 +1161,7 @@ def update_workspace_settings(data: dict, request: Request):
 
 
 @app.get("/api/activity/trend")
-def activity_trend(request: Request, days: int = Query(30, ge=1, le=365), interval: str = Query("day")):
-    """Processing counts in hour or day buckets, including empty intervals."""
+def activity_trend(request: Request, days: int = Query(30, ge=1, le=365), interval: str = "day"):
     require_api_key(request)
     if interval not in {"hour", "day"}:
         raise HTTPException(status_code=422, detail="interval must be hour or day")
@@ -869,11 +1222,19 @@ def activity_trend(request: Request, days: int = Query(30, ge=1, le=365), interv
         add_count(bucket, "processed", job.get("records_count"))
         add_count(bucket, "runs", 1)
 
-    if REVIEW_AUDIT_PATH.exists():
-        import csv
-        with REVIEW_AUDIT_PATH.open("r", encoding="utf-8", newline="") as fh:
-            for row in csv.DictReader(fh):
-                add_count(bucket_of(row.get("created_at")), "reviews", 1)
+    if interval == "hour":
+        earliest_bucket = datetime.fromisoformat(buckets[0].replace("Z", "+00:00"))
+    else:
+        earliest_bucket = datetime.fromisoformat(buckets[0]).replace(tzinfo=timezone.utc)
+    for row in query_review_audit(
+        """
+        SELECT created_at
+        FROM public.nexus_review_decision_audit
+        WHERE created_at >= %s
+        """,
+        (earliest_bucket,),
+    ):
+        add_count(bucket_of(row.get("created_at")), "reviews", 1)
 
     trend = [by_bucket[key] for key in buckets]
     total = sum(point["processed"] for point in trend)
@@ -902,21 +1263,19 @@ def create_output_destination(data: dict, request: Request):
     if not name or len(name) > 100:
         raise HTTPException(status_code=422, detail="name must be a non-empty string of at most 100 characters")
     if kind not in OUTPUT_DESTINATION_TYPES:
-        raise HTTPException(status_code=422, detail="type must be supabase, s3, or webhook")
+        raise HTTPException(status_code=422, detail="Only Supabase output destinations are supported")
     if not isinstance(config, dict):
         raise HTTPException(status_code=422, detail="config must be an object")
-
-    required = {
-        "supabase": ("table",),
-        "s3": ("bucket", "prefix"),
-        "webhook": ("url",),
-    }[kind]
-    missing = [field for field in required if not str(config.get(field) or "").strip()]
-    if missing:
-        raise HTTPException(status_code=422, detail=f"config missing: {', '.join(missing)}")
+    if config != {"table": "public.dedup_outputs"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Supabase output must target public.dedup_outputs",
+        )
+    if "enabled" in data and type(data["enabled"]) is not bool:
+        raise HTTPException(status_code=422, detail="enabled must be a boolean")
 
     destinations = read_output_destinations()
-    if any(item["id"] == name for item in destinations):
+    if any(item["id"].casefold() == name.casefold() for item in destinations):
         raise HTTPException(status_code=409, detail="Output destination already exists")
     entry = {
         "id": name,
@@ -943,6 +1302,164 @@ def delete_output_destination(destination_id: str, request: Request):
     destinations.remove(entry)
     write_output_destinations(destinations[len(DEFAULT_OUTPUT_DESTINATIONS):])
     return JSONResponse({"deleted": destination_id})
+
+
+@app.get("/api/engines")
+def list_engines(request: Request):
+    require_api_key(request)
+    return JSONResponse({
+        "engines": list(SUPPORTED_ENGINES.values()),
+        "total": len(SUPPORTED_ENGINES),
+    })
+
+
+def resolve_job_configuration(data):
+    engine_id = data.get("engine_id", "splink_duckdb")
+    if not isinstance(engine_id, str) or engine_id not in SUPPORTED_ENGINES:
+        raise HTTPException(status_code=422, detail="engine_id is not registered")
+    destination_id = data.get("output_destination_id")
+    if destination_id is None:
+        destination_id = read_workspace_settings()["default_output_destination"]
+    if not isinstance(destination_id, str):
+        raise HTTPException(status_code=422, detail="output_destination_id must be a string")
+    destination = next(
+        (item for item in read_output_destinations() if item.get("id") == destination_id),
+        None,
+    )
+    if destination is None:
+        raise HTTPException(status_code=422, detail="output_destination_id is not registered")
+    if destination.get("enabled") is not True:
+        raise HTTPException(status_code=409, detail="Output destination is disabled")
+    if destination.get("type") == "supabase" and destination.get("config") != {
+        "table": "public.dedup_outputs",
+    }:
+        raise HTTPException(status_code=422, detail="Supabase output destination has an unsupported table")
+    if destination.get("type") not in {"local", "supabase"}:
+        raise HTTPException(status_code=422, detail="Output destination type is not supported")
+    return SUPPORTED_ENGINES[engine_id], destination
+
+
+@app.get("/api/database/connections")
+def list_database_connections(request: Request):
+    require_api_key(request)
+    connections = read_connection_profiles()
+    return JSONResponse({
+        "connections": [public_connection_profile(item) for item in connections],
+        "total": len(connections),
+    })
+
+
+@app.post("/api/database/connections")
+def create_database_connection(data: dict, request: Request):
+    require_api_key(request)
+    values = validate_connection_profile(data)
+    encrypted_password = connection_encryption().encrypt(
+        values.pop("password").encode("utf-8")
+    ).decode("ascii")
+    with CONNECTION_PROFILES_LOCK:
+        connections = read_connection_profiles()
+        if any(
+            item.get("name", "").casefold() == values["name"].casefold()
+            for item in connections
+        ):
+            raise HTTPException(status_code=409, detail="Connection name already exists")
+        profile = {
+            "id": str(uuid.uuid4()),
+            **values,
+            "encrypted_password": encrypted_password,
+        }
+        connections.append(profile)
+        write_connection_profiles(connections)
+    return JSONResponse(
+        {"connection": public_connection_profile(profile)},
+        status_code=201,
+    )
+
+
+@app.delete("/api/database/connections/{connection_id}")
+def delete_database_connection(connection_id: str, request: Request):
+    require_api_key(request)
+    with CONNECTION_PROFILES_LOCK:
+        connections = read_connection_profiles()
+        profile = next(
+            (item for item in connections if item.get("id") == connection_id),
+            None,
+        )
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Database connection not found")
+        connections.remove(profile)
+        write_connection_profiles(connections)
+    return JSONResponse({"deleted": connection_id})
+
+
+@app.post("/api/database/connections/{connection_id}/test")
+def test_database_connection(connection_id: str, request: Request):
+    require_api_key(request)
+    profile = next(
+        (
+            item for item in read_connection_profiles()
+            if item.get("id") == connection_id
+        ),
+        None,
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Database connection not found")
+
+    from cryptography.fernet import InvalidToken
+
+    try:
+        password = connection_encryption().decrypt(
+            profile["encrypted_password"].encode("ascii")
+        ).decode("utf-8")
+    except (InvalidToken, KeyError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Stored database credentials cannot be decrypted",
+        ) from exc
+
+    import psycopg2
+
+    try:
+        connection = psycopg2.connect(
+            host=profile["host"],
+            port=profile["port"],
+            dbname=profile["database"],
+            user=profile["username"],
+            password=password,
+            connect_timeout=5,
+            sslmode=(
+                "prefer"
+                if profile["host"] == "localhost"
+                or (
+                    _is_loopback_database_host(profile["host"])
+                )
+                else "require"
+            ),
+        )
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                if cursor.fetchone() != (1,):
+                    raise HTTPException(
+                        status_code=502,
+                        detail="Database connection test returned an unexpected result",
+                    )
+        finally:
+            connection.close()
+    except psycopg2.Error as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Database connection test failed",
+        ) from exc
+
+    return JSONResponse({"id": connection_id, "status": "connected"})
+
+
+def _is_loopback_database_host(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 @app.get("/api/datasets")
@@ -1290,23 +1807,26 @@ def supabase_ingest(data: dict, request: Request):
 
 @app.get("/api/activity")
 def get_activity_feed(request: Request, limit: int = Query(15, ge=1, le=50)):
-    """Unified audit activity feed for workspace dashboard."""
     require_api_key(request)
     feed = []
 
-    # 1. Review decisions audit
-    if REVIEW_AUDIT_PATH.exists():
-        import csv
-        with REVIEW_AUDIT_PATH.open("r", encoding="utf-8", newline="") as fh:
-            rows = list(csv.DictReader(fh))
-        for row in rows[-limit:]:
-            feed.append({
-                "type": "review",
-                "title": f"Review: {row.get('decision')} on {row.get('record_id_l')} ↔ {row.get('record_id_r')}",
-                "detail": f"By {row.get('reviewer', 'unknown')} · {row.get('reason', 'No reason')[:60]}",
-                "time": row.get("created_at"),
-                "tone": "amber" if row.get("decision") == "REVIEW" else ("mint" if row.get("decision") == "MATCH" else "blue"),
-            })
+    rows = query_review_audit(
+        """
+        SELECT record_id_l, record_id_r, decision, reviewer, reason, created_at
+        FROM public.nexus_review_decision_audit
+        ORDER BY created_at DESC, audit_id DESC
+        LIMIT %s
+        """,
+        (limit,),
+    )
+    for row in rows:
+        feed.append({
+            "type": "review",
+            "title": f"Review: {row.get('decision')} on {row.get('record_id_l')} ↔ {row.get('record_id_r')}",
+            "detail": f"By {row.get('reviewer', 'unknown')} · {row.get('reason', 'No reason')[:60]}",
+            "time": row.get("created_at"),
+            "tone": "amber" if row.get("decision") == "REVIEW" else ("mint" if row.get("decision") == "MATCH" else "blue"),
+        })
 
     # 2. Ingested datasets
     if DATASET_REGISTRY_PATH.exists():
@@ -1667,6 +2187,117 @@ async def upload_dataset(
     return JSONResponse({"status": "uploaded", "dataset": dataset})
 
 
+def persist_predictions_to_supabase(predictions):
+    required = {"record_id_l", "record_id_r", "decision"}
+    if not required.issubset(predictions.columns):
+        raise HTTPException(
+            status_code=500,
+            detail="Splink output is missing required Supabase columns",
+        )
+
+    import psycopg2
+    from api.db import get_supabase_connection
+
+    model_version = read_model_version() or "splink-5.0.0"
+    saved = 0
+    try:
+        with get_supabase_connection() as connection:
+            with connection:
+                with connection.cursor() as cursor:
+                    for row in predictions.to_dict(orient="records"):
+                        record_id_l = str(row["record_id_l"])
+                        record_id_r = str(row["record_id_r"])
+                        if not record_id_l or not record_id_r:
+                            raise HTTPException(
+                                status_code=422,
+                                detail="Splink output contains an empty record identifier",
+                            )
+                        probability = clean_pair_probability(row.get("match_probability"))
+                        weight = clean_pair_probability(row.get("match_weight"))
+                        decision = str(row["decision"])
+                        values = (
+                            record_id_l,
+                            record_id_r,
+                            probability,
+                            weight,
+                            decision,
+                            model_version,
+                        )
+                        cursor.execute(
+                            """
+                            INSERT INTO public.dedup_outputs
+                                (record_id_l, record_id_r, match_probability,
+                                 match_weight, decision, model_version)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT DO NOTHING
+                            RETURNING pair_id
+                            """,
+                            values,
+                        )
+                        existing = cursor.fetchone()
+                        if existing is None:
+                            cursor.execute(
+                                """
+                                SELECT pair_id
+                                FROM public.dedup_outputs
+                                WHERE (record_id_l = %s AND record_id_r = %s)
+                                   OR (record_id_l = %s AND record_id_r = %s)
+                                LIMIT 1
+                                FOR UPDATE
+                                """,
+                                (record_id_l, record_id_r, record_id_r, record_id_l),
+                            )
+                            existing = cursor.fetchone()
+                            if existing is None:
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail="Supabase output conflicts with an existing record pair",
+                                )
+                            cursor.execute(
+                                """
+                                UPDATE public.dedup_outputs
+                                SET match_probability = %s,
+                                    match_weight = %s,
+                                    decision = %s,
+                                    model_version = %s,
+                                    created_at = NOW()
+                                WHERE pair_id = %s
+                                """,
+                                (probability, weight, decision, model_version, existing[0]),
+                            )
+                        saved += 1
+    except psycopg2.Error as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not persist job outputs to Supabase",
+        ) from exc
+    return saved
+
+
+def write_job_output(predictions, job_id, destination):
+    if destination.get("type") not in {"local", "supabase"}:
+        raise HTTPException(status_code=422, detail="Output destination type is not supported")
+    output_root = OUTPUT_DIR / "jobs" / job_id
+    output_path = output_root / "splink_predictions.parquet"
+    temporary_path = output_root / f".splink_predictions.{uuid.uuid4().hex}.tmp"
+    output_root.mkdir(parents=True, exist_ok=True)
+    try:
+        predictions.to_parquet(temporary_path, index=False)
+        temporary_path.replace(output_path)
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+    if destination["type"] == "supabase":
+        persist_predictions_to_supabase(predictions)
+    return {
+        "destination_id": destination["id"],
+        "destination_name": destination["name"],
+        "type": destination["type"],
+        "file": output_path.relative_to(OUTPUT_DIR).as_posix(),
+    }
+
+
 @app.post("/api/jobs")
 def create_job(request: Request, data: dict):
     require_api_key(request)
@@ -1674,6 +2305,7 @@ def create_job(request: Request, data: dict):
     dataset_id = str(data.get("dataset_id", "")).strip()
     if not dataset_id:
         raise HTTPException(status_code=422, detail="dataset_id is required")
+    engine, destination = resolve_job_configuration(data)
     registry = read_dataset_registry()
     datasets = {item["id"]: item for item in registry["datasets"] if "id" in item}
     if dataset_id not in datasets:
@@ -1737,6 +2369,8 @@ def create_job(request: Request, data: dict):
             "scope": "job",
             "source": dataset_id,
             "job_id": job_id,
+            "engine_id": engine["id"],
+            "output_destination_id": destination["id"],
             "input_rows": len(df_raw),
             "pairs_scored": len(pred_df),
             "selected_columns": valid_cols,
@@ -1744,6 +2378,7 @@ def create_job(request: Request, data: dict):
             "runtime_seconds": duration,
         }
 
+        job_output = write_job_output(pred_df, job_id, destination)
         PREDICTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
         pred_df.to_parquet(PREDICTIONS_PATH, index=False)
         from src.config import write_meta
@@ -1766,6 +2401,12 @@ def create_job(request: Request, data: dict):
             "records_count": len(df_raw),
             "pairs_scored": len(pred_df),
             "selected_columns": valid_cols,
+            "engine_id": engine["id"],
+            "engine_name": engine["name"],
+            "output_destination_id": destination["id"],
+            "output_destination_name": destination["name"],
+            "output_type": destination["type"],
+            "output_file": job_output["file"],
             "duration": f"{duration}s",
             "created_at": run_meta["created_at"],
         }
@@ -1778,24 +2419,49 @@ def create_job(request: Request, data: dict):
 
         return JSONResponse({"status": "success", "job": job_record})
 
-    except HTTPException:
-        raise
-    except Exception as exc:
+    except HTTPException as exc:
         duration = round(time.perf_counter() - started, 2)
+        error_message = (
+            exc.detail
+            if exc.status_code < 500
+            else "Pipeline failed; contact support with the job ID."
+        )
+        if exc.status_code >= 500:
+            logger.error("Job %s failed with HTTP %s", job_id, exc.status_code)
         failed_job = {
             "id": job_id,
             "dataset_id": dataset_id,
             "dataset_name": dataset.get("name", dataset_id),
             "status": "Failed",
-            "error": str(exc),
+            "error": error_message,
             "duration": f"{duration}s",
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         reg = read_job_registry()
         reg["jobs"].insert(0, failed_job)
         JOB_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        JOB_REGISTRY_PATH.write_text(__import__("json").dumps(reg, indent=2), encoding="utf-8")
-        raise HTTPException(status_code=500, detail=f"Deduplication pipeline failed: {type(exc).__name__}: {exc}")
+        JOB_REGISTRY_PATH.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+        raise
+    except Exception as exc:
+        logger.error("Job %s failed with %s", job_id, type(exc).__name__)
+        duration = round(time.perf_counter() - started, 2)
+        failed_job = {
+            "id": job_id,
+            "dataset_id": dataset_id,
+            "dataset_name": dataset.get("name", dataset_id),
+            "status": "Failed",
+            "error": "Pipeline failed; contact support with the job ID.",
+            "duration": f"{duration}s",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        reg = read_job_registry()
+        reg["jobs"].insert(0, failed_job)
+        JOB_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        JOB_REGISTRY_PATH.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Deduplication pipeline failed; job_id={job_id}",
+        ) from exc
 
 
 @app.get("/api/jobs")
@@ -1818,15 +2484,29 @@ def get_job(job_id: str, request: Request):
 
 
 @app.get("/api/jobs/{job_id}/results")
-def get_job_results(job_id: str, request: Request, page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=100)):
+def get_job_results(job_id: str, request: Request, page: int = 1, per_page: int = 50):
     """Return results summary or scored pairs for a given job."""
     require_api_key(request)
+    if page < 1 or per_page < 1 or per_page > 100:
+        raise HTTPException(status_code=422, detail="page must be positive and per_page must be from 1 to 100")
     registry = read_job_registry()
     job = next((item for item in registry["jobs"] if item["id"] == job_id), None)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    
-    df = get_predictions()
+
+    output_file = job.get("output_file")
+    if output_file:
+        output_root = (OUTPUT_DIR / "jobs").resolve()
+        output_path = (OUTPUT_DIR / output_file).resolve()
+        try:
+            output_path.relative_to(output_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail="Job output path is invalid") from exc
+        if not output_path.is_file():
+            raise HTTPException(status_code=404, detail="Job output file not found")
+        df = pd.read_parquet(output_path)
+    else:
+        df = get_predictions()
     if df is None:
         return JSONResponse({"job_id": job_id, "pairs": [], "total": 0, "page": page, "per_page": per_page})
     
@@ -1877,6 +2557,7 @@ def run_dedup(
         status_code=501,
         detail="Uploaded dataset validation is available, but external dataset pipeline execution is not connected",
     )
+    
     import pandas as pd
     from src.config import PROCESSED_DATA_PATH, OUTPUT_DIR, PREDICTIONS_PATH
     from src.load_data import load_data
@@ -2007,7 +2688,6 @@ def health():
 
 @app.get("/api/stats")
 def stats():
-    """Get statistics."""
     df = get_predictions()
     if df is None:
         return JSONResponse({
@@ -2030,10 +2710,67 @@ def stats():
     })
 
 
+def _compute_metrics_at_thresholds(gold_df, preds_df, thresholds):
+    """Compute precision/recall/F1 at each threshold from merged gold+predictions."""
+    history = []
+    for thr in thresholds:
+        pred_pos = preds_df['match_probability'] >= thr
+        t_tp = int((pred_pos & (gold_df['label'] == 'match')).sum())
+        t_fp = int((pred_pos & (gold_df['label'] == 'no_match')).sum())
+        t_fn = int((~pred_pos & (gold_df['label'] == 'match')).sum())
+        t_p = float(t_tp / (t_tp + t_fp)) if (t_tp + t_fp) else 0.0
+        t_r = float(t_tp / (t_tp + t_fn)) if (t_tp + t_fn) else 0.0
+        t_f1 = float(2 * t_p * t_r / (t_p + t_r)) if (t_p + t_r) else 0.0
+        history.append({
+            "label": f"thr {thr:.2f}",
+            "threshold": thr,
+            "precision": round(t_p, 4),
+            "recall": round(t_r, 4),
+            "f1": round(t_f1, 4),
+        })
+    return history
+
+
+def _get_version_trend():
+    """Build evaluation trend across saved model versions."""
+    from src.model_lifecycle import list_versions, version_dir
+    import json
+    versions = list_versions()
+    if not versions:
+        return []
+    trend = []
+    for v in versions:
+        vid = v["version"]
+        ev_path = version_dir(vid) / "evaluation.json"
+        if ev_path.exists():
+            ev = json.loads(ev_path.read_text(encoding="utf-8"))
+            trend.append({
+                "version": vid,
+                "created_at": v.get("created_at"),
+                "decision_rates": ev.get("decision_rates", {}),
+                "pairs_scored": v.get("pairs_scored"),
+                "scope": v.get("scope"),
+            })
+    trend.sort(key=lambda x: x.get("created_at", ""))
+    return trend
+
+
 @app.get("/api/evaluation")
 def evaluation_metrics(request: Request):
-    """Return model evaluation metrics computed against gold labels."""
     require_api_key(request)
+    return JSONResponse({
+        "status": "placeholder",
+        "precision": None,
+        "recall": None,
+        "f1": None,
+        "review_rate": None,
+        "evaluation_samples": 0,
+        "history": [],
+        "version_trend": [],
+        "timestamp": pd.Timestamp.now("UTC").isoformat(),
+        "note": "Evaluasi trend dinonaktifkan sementara."
+    })
+
     gold_path = PROJECT_ROOT / "data" / "labels" / "gold_labels_upgraded.csv"
     preds_df = None
     if EVALUATION_PREDICTIONS_PATH.exists():
@@ -2052,6 +2789,7 @@ def evaluation_metrics(request: Request):
             "review_rate": 0.0,
             "evaluation_samples": 0,
             "history": [],
+            "version_trend": [],
             "timestamp": pd.Timestamp.now("UTC").isoformat()
         })
     
@@ -2076,23 +2814,8 @@ def evaluation_metrics(request: Request):
         f1 = float(2 * prec * rec / (prec + rec)) if (prec + rec) else 0.0
         review_rate = float((preds_df['decision'] == 'REVIEW').sum() / len(preds_df)) if len(preds_df) else 0.0
 
-        # Threshold sweep for evaluation curve / trend across thresholds 0.50 .. 0.95
-        history = []
-        for thr in [0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95]:
-            pred_pos = m['match_probability'] >= thr
-            t_tp = int((pred_pos & (m['label'] == 'match')).sum())
-            t_fp = int((pred_pos & (m['label'] == 'no_match')).sum())
-            t_fn = int((~pred_pos & (m['label'] == 'match')).sum())
-            t_p = float(t_tp / (t_tp + t_fp)) if (t_tp + t_fp) else 0.0
-            t_r = float(t_tp / (t_tp + t_fn)) if (t_tp + t_fn) else 0.0
-            t_f1 = float(2 * t_p * t_r / (t_p + t_r)) if (t_p + t_r) else 0.0
-            history.append({
-                "label": f"thr {thr:.2f}",
-                "threshold": thr,
-                "precision": round(t_p, 4),
-                "recall": round(t_r, 4),
-                "f1": round(t_f1, 4),
-            })
+        # Evaluation trend across model versions (replacing threshold sweep)
+        version_trend = _get_version_trend()
 
         return JSONResponse({
             "status": "evaluated",
@@ -2104,7 +2827,8 @@ def evaluation_metrics(request: Request):
             "evaluation_samples": len(m),
             "gold_source": gold_path.name,
             "prediction_source": EVALUATION_PREDICTIONS_PATH.name,
-            "history": history,
+            "history": [],  # threshold sweep disabled; use version_trend instead
+            "version_trend": version_trend,
             "timestamp": pd.Timestamp.now("UTC").isoformat()
         })
     except Exception as e:
@@ -2116,7 +2840,8 @@ def evaluation_metrics(request: Request):
             "f1": 0.0,
             "review_rate": 0.0,
             "evaluation_samples": 0,
-            "history": []
+            "history": [],
+            "version_trend": []
         })
 
 

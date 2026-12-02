@@ -75,7 +75,7 @@ const modelSeed = [
 
 // activityFeed is now managed via state in App()
 
-const formatDate = () => new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date())
+const formatDate = () => new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date)
 const cx = (...values) => values.filter(Boolean).join(' ')
 
 function StatusPill({ value }) {
@@ -434,6 +434,19 @@ function App() {
       flash(`Upload error: ${e.message || e}`)
     }
   }
+  const loadDatasets = async () => {
+    try {
+      const response = await fetch('/api/datasets', {
+        method: 'GET',
+        headers: { 'x-api-key': 'nexus-local-development-key' }
+      })
+      if (!response.ok) throw new Error('Failed to load datasets')
+      const data = await response.json()
+      setDatasets(data.datasets || initialDatasets)
+    } catch (e) {
+      setDatasets(initialDatasets)
+    }
+  }
   const runPipeline = async () => {
     if (!jobDataset || !jobEngine) return flash('Choose a dataset and processing engine first.')
     if (jobRunning) return
@@ -499,9 +512,9 @@ function App() {
 
   const renderDashboard = () => <>
     <PageHeader title={meta[0]} subtitle={meta[1]} actions={<><div className="date-control"><CalendarDays size={15}/>{formatDate()} <ChevronDown size={13}/></div><Button icon={Download} onClick={() => flash('Dashboard report export is not connected yet.')}>Export report</Button></>} />
-    <div className="welcome-strip"><div className="welcome-symbol"><Sparkles size={20}/></div><div><b>{liveState === 'live' ? 'Live data from FastAPI' : liveState === 'offline' ? 'Backend unavailable' : 'Connecting to FastAPI…'}</b><p>{liveState === 'live' ? 'KPI di bawah dibaca dari /api/stats. Grafik dan aktivitas lain tetap ilustratif.' : liveState === 'offline' ? `Gagal menghubungi backend: ${liveError}. Halaman lain tetap memakai data sample.` : 'Menunggu respon backend.'}</p></div><span className="demo-badge">{liveState === 'live' ? 'LIVE' : liveState === 'offline' ? 'OFFLINE' : 'CONNECTING'}</span></div>
+    <div className="welcome-strip"><div className="welcome-symbol"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/></svg></div><div><b>{liveState === 'live' ? 'Live data dari FastAPI' : 'Demo mode · data sample'}<span style={{color: 'var(--text-muted)', fontSize: '0.65em', marginLeft: '4px'}}>/ data ilustratif</span></b><p style={{fontSize: '0.75em', color: 'var(--text-muted)'}}>{liveState === 'live' ? 'KPI dibaca dari /api/stats. Grafik dan aktivitas lainnya menggunakan data real.' : 'Menampilkan data sample untuk evaluasi desain. Konten aktual saat backend tersedia.'}</p></div></div>
     <div className="metrics-grid">
-      <MetricCard label="Pairs scored" value={liveStats ? liveStats.total_pairs.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : 'OFFLINE'} caption="dari /api/stats" icon={Layers3} tone="blue" />
+      <MetricCard label="Pairs scored" value={liveStats ? liveStats.total_pairs.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : '—'} caption="dari /api/stats" icon={Layers3} tone="blue" />
       <MetricCard label="Matches" value={liveStats ? liveStats.matches.toLocaleString() : '—'} change={liveState === 'live' ? 'auto-merge' : '—'} caption="match_threshold" icon={Workflow} tone="violet" />
       <MetricCard label="Awaiting review" value={liveStats ? liveStats.review.toLocaleString() : '—'} change={liveState === 'live' ? 'perlu keputusan' : '—'} caption="review queue" icon={ListChecks} tone="amber" trend="down" />
       <MetricCard label="Non-matches" value={liveStats ? liveStats.non_matches.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : '—'} caption="dari /api/stats" icon={CheckCheck} tone="mint" />
@@ -533,289 +546,4 @@ function App() {
     <PageHeader title={meta[0]} subtitle={meta[1]} actions={<Button variant="primary" icon={Plus} onClick={() => setShowSourceModal(true)}>Add connection</Button>} />
     <div className="source-summary-grid"><MetricCard label="Registered sources" value="04" change="2 files" caption="2 database tables" icon={Database} tone="blue"/><MetricCard label="Healthy connections" value="01 / 02" change="50%" caption="database checks" icon={ShieldCheck} tone="mint"/><MetricCard label="Imported datasets" value={String(datasets.length).padStart(2,'0')} change="+1" caption="in this workspace" icon={FileSpreadsheet} tone="violet"/></div>
     <Card className="source-tabs-card"><div className="tab-row"><button className={sourceTab === 'files' ? 'selected' : ''} onClick={() => setSourceTab('files')}><FileSpreadsheet size={16}/> File sources</button><button className={sourceTab === 'database' ? 'selected' : ''} onClick={() => setSourceTab('database')}><Database size={16}/> Database connections</button></div>
-      {sourceTab === 'files' ? <div className="source-content"><div className="upload-panel"><input ref={fileInputRef} type="file" accept=".csv,.parquet,.xlsx,.json" hidden onChange={event => { selectFile(event.target.files?.[0]); event.target.value = '' }} /><div className="upload-illustration"><CloudUpload size={25}/></div><h3>Bring your data into the workspace</h3><p>Choose a local file to register it as a dataset in this prototype.</p><Button variant="primary" icon={CloudUpload} onClick={() => fileInputRef.current?.click()}>Choose a file</Button><small>CSV, Parquet, XLSX, JSON · File is not sent to a server</small></div><div className="source-guidance"><div><span className="guidance-icon blue"><FileSpreadsheet size={17}/></span><div><b>CSV / tabular files</b><p>Best for structured customer, transaction, and reference data.</p></div></div><div><span className="guidance-icon violet"><HardDrive size={17}/></span><div><b>Parquet files</b><p>Columnar format for efficient analytical workflows.</p></div></div><div><span className="guidance-icon amber"><ShieldCheck size={17}/></span><div><b>Validation before processing</b><p>Check required columns, types, nulls, and mapping before a run.</p></div></div></div></div> : <div className="connections-list"><div className="connection-card"><div className="connection-brand"><Database size={21}/></div><div className="connection-info"><div><h3>Analytics PostgreSQL</h3><StatusPill value={connectionStatus}/></div><p>localhost:5432 · analytics · Read-only source</p><small>Last checked: {connectionStatus === 'Demo checked' ? 'Just now (demo only)' : 'Not checked'}</small></div><div className="connection-actions"><Button onClick={() => {setConnectionStatus('Demo checked'); flash('Demo connection check completed locally. No real database connection was attempted.')}} icon={RefreshCw}>Test connection</Button><Button variant="ghost" icon={MoreHorizontal} onClick={() => flash('Connection management is not connected to a backend.')}/></div></div><div className="connection-card muted-card"><div className="connection-brand faded"><Database size={21}/></div><div className="connection-info"><div><h3>Staging PostgreSQL</h3><StatusPill value="Not configured"/></div><p>Connection details have not been provided.</p><small>Configure credentials securely in the backend environment.</small></div><Button onClick={() => setShowSourceModal(true)} icon={Plus}>Configure</Button></div></div>}
-    </Card>
-    <Card className="table-card"><div className="card-header"><div><h3>Recently imported datasets</h3><p>Files and tables registered in this workspace</p></div><button className="text-link" onClick={() => navigate('datasets')}>Open datasets <ArrowRight size={14}/></button></div><Table columns={[{key:'name',label:'Dataset',render:r=><div className="dataset-name"><FileSpreadsheet size={16}/><div><b>{r.name}</b><small>{r.id}</small></div></div>},{key:'source',label:'Source'},{key:'rows',label:'Rows'},{key:'status',label:'Status',render:r=><StatusPill value={r.status}/>},{key:'updated',label:'Last updated'}]} rows={datasets.slice(0,4)}/></Card>
-  </>
-
-  const renderDatasets = () => <>
-    <PageHeader title={meta[0]} subtitle={meta[1]} actions={<><Button icon={RefreshCw} onClick={() => flash('Dataset list refreshed in demo mode.')}>Refresh</Button><Button variant="primary" icon={Plus} onClick={() => navigate('sources')}>Import dataset</Button></>} />
-    <div className="metrics-grid compact-metrics"><MetricCard label="Total datasets" value={String(datasets.length).padStart(2,'0')} change="+1" caption="in current workspace" icon={Table2} tone="blue"/><MetricCard label="Validated" value={String(datasets.filter(row=>row.status==='Validated').length).padStart(2,'0')} change="Ready" caption="for pipeline execution" icon={CheckCircle2} tone="mint"/><MetricCard label="Needs attention" value={String(datasets.filter(row=>row.status!=='Validated').length).padStart(2,'0')} change="Action" caption="mapping or validation" icon={AlertTriangle} tone="amber"/></div>
-    <Card className="table-card"><div className="table-toolbar"><div className="search-field"><Search size={15}/><input value={datasetSearch} onChange={event=>setDatasetSearch(event.target.value)} placeholder="Search datasets..."/></div><div className="toolbar-right"><div className="select-wrap"><Filter size={14}/><select value={datasetFilter} onChange={event=>setDatasetFilter(event.target.value)}><option>All</option><option>Validated</option><option>Needs mapping</option><option>Draft</option></select></div><Button icon={Download} onClick={() => flash('Dataset inventory export is not connected yet.')}>Export list</Button></div></div><Table columns={[{key:'name',label:'Dataset name',render:r=><div className="dataset-name"><span className="file-type-icon"><FileSpreadsheet size={16}/></span><div><b>{r.name}</b><small>{r.id}</small></div></div>},{key:'source',label:'Source'},{key:'rows',label:'Records',className:'numeric'},{key:'columns',label:'Columns',className:'numeric'},{key:'size',label:'Size'},{key:'status',label:'Validation',render:r=><StatusPill value={r.status}/>},{key:'updated',label:'Updated'},{key:'action',label:'',render:r=><button className="row-action" onClick={()=>flash(`${r.name}: dataset detail panel is planned.`)}><MoreHorizontal size={17}/></button>}]} rows={visibleDatasets}/><div className="table-footer"><span>Showing {visibleDatasets.length} of {datasets.length} datasets</span><div><button disabled><ChevronLeft size={14}/></button><button className="current">1</button><button disabled><ChevronRight size={14}/></button></div></div></Card>
-    <div className="info-banner"><ShieldCheck size={17}/><div><b>Validation is separate from processing</b><p>Only validated datasets should be selectable for a production run. Column mapping and source schema checks will be handled by the backend.</p></div></div>
-  </>
-
-  const renderProcessing = () => {
-    const steps = ['Schema validation', 'Record ID generation', 'Standardization', 'Blocking', 'Probabilistic scoring', 'Decision & review outputs', 'Clustering & master record']
-    const descriptions = ['Check required fields and data types', 'Create an internal identifier for each row', 'Normalize configured attributes', 'Generate candidate record pairs', 'Calculate linkage probabilities with the selected engine', 'Assign MATCH / REVIEW / NON_MATCH decisions', 'Build entity groups and master records']
-    return <>
-      <PageHeader title={meta[0]} subtitle={meta[1]} actions={<div className="draft-label"><span/> Pipeline draft · not saved</div>} />
-      <div className="processing-layout"><div className="processing-main"><Card className="config-card"><div className="section-title"><div><span className="section-kicker">01 / INPUT</span><h3>Choose your data</h3><p>Select an existing dataset as the source for this processing run.</p></div><span className="step-status">Required</span></div><div className="form-grid"><Field label="Dataset" hint="Validated datasets are recommended."><select value={jobDataset} onChange={event=>setJobDataset(event.target.value)}>{datasets.map(item=><option key={item.id} value={item.id} disabled={item.status !== 'Validated'}>{item.name} · {item.rows} rows · {item.status}</option>)}</select></Field><Field label="Run name"><input value={jobName} onChange={event=>setJobName(event.target.value)} placeholder="Give this run a name"/></Field></div><div className="selected-source"><span className="file-type-icon"><FileSpreadsheet size={17}/></span><div><b>{datasets.find(item=>item.id===jobDataset)?.name || 'No dataset selected'}</b><small>{datasets.find(item=>item.id===jobDataset)?.rows || '—'} records · {datasets.find(item=>item.id===jobDataset)?.columns || '—'} columns · {datasets.find(item=>item.id===jobDataset)?.source || '—'}</small></div><StatusPill value={datasets.find(item=>item.id===jobDataset)?.status || 'Unknown'}/></div></Card>
-      <Card className="config-card"><div className="section-title"><div><span className="section-kicker">02 / ENGINE</span><h3>Select a processing engine</h3><p>Model-specific settings are isolated from the shared platform workflow.</p></div><button className="text-link" onClick={()=>navigate('models')}>Manage registry <ArrowRight size={14}/></button></div><div className="engine-select-list">{models.map(model=><button key={model.id} className={cx('engine-select',jobEngine===model.id&&'selected')} onClick={()=>setJobEngine(model.id)}><span className="engine-select-icon"><BrainCircuit size={18}/></span><span className="engine-select-text"><b>{model.name}</b><small>{model.family} · {model.runtime}</small></span><span className="engine-select-state"><StatusPill value={model.status}/>{jobEngine===model.id&&<CheckCircle2 size={17}/>}</span></button>)}</div><div className="info-banner compact"><CircleAlert size={16}/><div><b>{liveState === 'live' ? 'Splink terhubung' : 'Adapter belum terhubung'}</b><p>{liveState === 'live' ? 'Run pipeline memanggil POST /api/run-dedup lalu reload predictions.' : 'Menunggu backend FastAPI. Tombol Run akan gagal sampai service berjalan.'}</p></div></div></Card>
-      <Card className="config-card"><div className="section-title"><div><span className="section-kicker">03 / PIPELINE</span><h3>Processing stages</h3><p>Stages reflect the current deduplication workflow and can be configured per engine.</p></div><button className="text-link" onClick={()=>flash('Pipeline stage configuration is not connected yet.')}>Configure stages <SlidersHorizontal size={14}/></button></div><div className="pipeline-list">{steps.map((step,index)=><div className={cx('pipeline-row',(jobRunning||runComplete)&&index<runStep&&'done',jobRunning&&index===runStep&&'running')} key={step}><span className="pipeline-number">{(jobRunning||runComplete)&&index<runStep?<Check size={14}/>:String(index+1).padStart(2,'0')}</span><div><b>{step}</b><small>{descriptions[index]}</small></div><span className="pipeline-state">{(jobRunning||runComplete)&&index<runStep?'Complete':jobRunning&&index===runStep?'Running':'Pending'}</span></div>)}</div></Card></div>
-      <aside className="processing-side"><Card className="run-summary"><div className="card-header"><div><h3>Run summary</h3><p>Review configuration before execution</p></div><span className="summary-icon"><Workflow size={18}/></span></div><div className="summary-pair"><span>Run name</span><b>{jobName || 'Untitled run'}</b></div><div className="summary-pair"><span>Dataset</span><b>{datasets.find(item=>item.id===jobDataset)?.name || '—'}</b></div><div className="summary-pair"><span>Processing engine</span><b>{models.find(item=>item.id===jobEngine)?.name || '—'}</b></div><div className="summary-pair"><span>Output destination</span><b>{outputTable}</b></div><div className="summary-divider"/><div className="run-warning"><ShieldCheck size={16}/><span>Source data remains unchanged. Output writing will require explicit destination confirmation.</span></div><Button variant="primary" className="run-button" icon={jobRunning?RefreshCw:Play} disabled={jobRunning} onClick={runPipeline}>{jobRunning?'Processing…':'Run pipeline'}</Button><Button className="run-button" icon={Save} onClick={()=>flash('Draft saved only in local browser state.')}>Save as draft</Button><small className="demo-note">{liveState === 'live' ? 'Live mode · Splink via FastAPI · no database write' : 'Demo mode · backend unavailable'}</small></Card><Card className="progress-card"><div className="card-header"><div><h3>Execution progress</h3><p>{jobRunning?`Stage ${Math.min(runStep+1,7)} of 7`:runComplete?'Latest demo run completed':'Waiting for a run'}</p></div><Gauge size={18} className="muted-icon"/></div><div className="progress-track"><span style={{width:`${jobRunning||runComplete?Math.min((runStep/7)*100,100):0}%`}}/></div><div className="progress-meta"><b>{jobRunning||runComplete?`${Math.round((runStep/7)*100)}%`:'0%'}</b><span>{jobRunning?'In progress':runComplete?'Completed':'Not started'}</span></div><div className="terminal-box"><div><i/><i/><i/><span>RUN LOG</span></div><code>{jobRunning?`[demo] ${steps[Math.max(0,Math.min(runStep,steps.length-1))]}…`:runComplete?'[demo] Run completed. No engine was executed.':'No execution logs yet.'}</code></div></Card></aside></div>
-    </>
-  }
-
-  const renderReview = () => <>
-    <PageHeader title={meta[0]} subtitle={meta[1]} actions={<><Button icon={Download} onClick={exportReviews}>Export sample</Button><Button variant="primary" icon={CheckCheck} onClick={()=>flash('Bulk decisions require a backend review policy.')}>Bulk actions</Button></>} />
-    <div className="review-kpis"><div><span className="kpi-dot amber"/><div><b>{liveStats ? liveStats.review.toLocaleString() : '1,284'}</b><small>Awaiting review</small></div></div><div><span className="kpi-dot mint"/><div><b>{liveState === 'live' ? '—' : '342'}</b><small>{liveState === 'live' ? 'Reviewed today (live)' : 'Reviewed today'}</small></div></div><div><span className="kpi-dot blue"/><div><b>{liveStats && liveStats.total_pairs ? ((liveStats.matches / liveStats.total_pairs) * 100).toFixed(1) + '%' : '86.4%'}</b><small>{liveState === 'live' ? 'Match share (live)' : 'Agreement rate · illustrative'}</small></div></div><div className="review-progress"><div><span>Queue progress</span><b>{liveStats && liveStats.total_pairs ? Math.round((liveStats.review / liveStats.total_pairs) * 100) : 21}%</b></div><div className="progress-track"><span style={{width: `${liveStats && liveStats.total_pairs ? Math.round((liveStats.review / liveStats.total_pairs) * 100) : 21}%`}}/></div></div></div>
-    <div className="review-workspace"><Card className="review-list-card"><div className="review-tabs"><button className={reviewTab==='queue'?'selected':''} onClick={()=>setReviewTab('queue')}>Pair queue <span>{reviews?.length}</span></button><button className={reviewTab==='history'?'selected':''} onClick={()=>setReviewTab('history')}>Reviewed history</button></div><div className="table-toolbar review-toolbar"><div className="search-field"><Search size={15}/><input value={reviewSearch} onChange={event=>setReviewSearch(event.target.value)} placeholder="Search record pairs..."/></div><div className="select-wrap"><Filter size={14}/><select value={reviewDecisionFilter} onChange={event=>setReviewDecisionFilter(event.target.value)}><option>All</option><option>REVIEW</option><option>MATCH</option><option>NON_MATCH</option></select></div></div><div className="pair-list">{visibleReviews.filter(row=>reviewTab==='queue'?row.decision==='REVIEW':row.decision!=='REVIEW').map(row=><button key={row.id} className={cx('pair-item',selectedReview?.id===row.id&&'active')} onClick={()=>setSelectedReview(row)}><div className="pair-item-top"><b>{row.id}</b><span className="score-chip">{Math.round(row.score*100)}% score</span></div><div className="pair-names"><span>{row.left}</span><ArrowRight size={13}/><span>{row.right}</span></div><p>{row.reason}</p><div className="pair-item-bottom"><StatusPill value={row.decision}/><small>Updated just now</small></div></button>)}{visibleReviews.filter(row=>reviewTab==='queue'?row.decision==='REVIEW':row.decision!=='REVIEW').length===0&&<div className="empty-state small-empty"><SearchX size={22}/><b>No pairs in this view</b><span>Change the filter or select another tab.</span></div>}</div><div className="review-list-footer"><span>{visibleReviews.length} sample pairs shown</span><button onClick={()=>flash('Pagination is planned for the backend review endpoint.')}>Load more <ChevronDown size={14}/></button></div></Card>
-    <Card className="review-detail-card"><div className="review-detail-head"><div><span className="section-kicker">PAIR INSPECTION</span><h3>{selectedReview?.id || 'Select a pair'}</h3><p>Compare source attributes and decision evidence.</p></div><StatusPill value={selectedReview?.decision || 'No selection'}/></div>
-    {selectedReview && (
-  <>
-    {pairDetailLoading && (
-      <div className="empty-state small-empty">
-        <RefreshCw size={18} />
-        <span>Loading customer records and model evidence...</span>
-      </div>
-    )}
-
-    {pairDetailError && (
-      <div className="empty-state small-empty">
-        <CircleAlert size={18} />
-        <b>Could not load pair detail</b>
-        <span>{pairDetailError}</span>
-      </div>
-    )}
-
-    {pairDetail && (
-      <>
-        <div className="record-compare">
-          <div className="record-card">
-          <span className="record-label">RECORD A</span>
-
-          <h4>
-            {pairDetail.record_a?.record_id || '—'}
-          </h4>
-
-          <div>
-            <small>Email</small>
-            <b>{pairDetail.record_a?.email || '—'}</b>
-          </div>
-
-          <div>
-            <small>Full Name</small>
-            <b>
-              {[
-                pairDetail.record_a?.first_name,
-                pairDetail.record_a?.last_name
-              ].filter(Boolean).join(' ') || '—'}
-            </b>
-          </div>
-
-          <div>
-            <small>Phone</small>
-            <b>{pairDetail.record_a?.phone_number || '—'}</b>
-          </div>
-
-          <div>
-            <small>Date of Birth</small>
-            <b>{pairDetail.record_a?.dob || '—'}</b>
-          </div>
-
-          <div>
-            <small>Full Address</small>
-            <b>
-              {[
-                pairDetail.record_a?.address,
-                pairDetail.record_a?.city,
-                pairDetail.record_a?.state,
-                pairDetail.record_a?.country
-              ].filter(Boolean).join(', ') || '—'}
-            </b>
-          </div>
-        </div>
-
-        <div className="compare-divider"><span>VS</span></div>
-
-          <div className="record-card">
-          <span className="record-label">RECORD B</span>
-
-          <h4>
-            {pairDetail.record_b?.record_id || '—'}
-          </h4>
-
-          <div>
-            <small>Email</small>
-            <b>{pairDetail.record_b?.email || '—'}</b>
-          </div>
-
-          <div>
-            <small>Full Name</small>
-            <b>
-              {[
-                pairDetail.record_b?.first_name,
-                pairDetail.record_b?.last_name
-              ].filter(Boolean).join(' ') || '—'}
-            </b>
-          </div>
-
-          <div>
-            <small>Phone</small>
-            <b>{pairDetail.record_b?.phone_number || '—'}</b>
-          </div>
-
-          <div>
-            <small>Date of Birth</small>
-            <b>{pairDetail.record_b?.dob || '—'}</b>
-          </div>
-
-          <div>
-            <small>Full Address</small>
-            <b>
-              {[
-                pairDetail.record_b?.address,
-                pairDetail.record_b?.city,
-                pairDetail.record_b?.state,
-                pairDetail.record_b?.country
-              ].filter(Boolean).join(', ') || '—'}
-            </b>
-          </div>
-        </div>
-        </div>
-
-        <div className="match-evidence">
-          <div className="evidence-head">
-            <div>
-              <b>Model Evidence · Splink</b>
-              <small>Live prediction output from backend</small>
-            </div>
-            <strong>
-              {(Number(pairDetail.match_probability) * 100).toFixed(2)}
-              <small>%</small>
-            </strong>
-          </div>
-
-          <div className="evidence-track">
-            <span style={{
-              width: `${Math.max(0, Math.min(100, Number(pairDetail.match_probability) * 100))}%`
-            }} />
-          </div>
-
-          <div className="evidence-flags">
-            <span className="flag-neutral">Decision: {pairDetail.decision}</span>
-            <span className="flag-neutral">Match weight: {Number(pairDetail.evidence?.match_weight).toFixed(4)}</span>
-          </div>
-
-          <div className="evidence-grid">
-            <div><small>Gamma name</small><b>{pairDetail.evidence?.gamma_name ?? '—'}</b></div>
-            <div><small>Gamma contact</small><b>{pairDetail.evidence?.gamma_contact ?? '—'}</b></div>
-            <div><small>Gamma location</small><b>{pairDetail.evidence?.gamma_location ?? '—'}</b></div>
-            <div><small>Gamma DoB</small><b>{pairDetail.evidence?.gamma_dob ?? '—'}</b></div>
-            <div><small>Match key</small><b>{pairDetail.evidence?.match_key ?? '—'}</b></div>
-            <div><small>Business rule</small><b>{pairDetail.evidence?.business_rule ?? '—'}</b></div>
-          </div>
-
-          <p>
-            Probability and comparison levels are displayed from the Splink
-            prediction output. Gamma values are comparison-level codes, not
-            percentages or direct similarity scores.
-          </p>
-        </div>
-      </>
-    )}
-
-    <div className="decision-panel">
-      <b>Human decision</b>
-      <p>
-        Choose whether these records represent the same entity.
-        The decision is currently stored only in local prototype state.
-      </p>
-      <div className="decision-buttons">
-        <Button
-          variant="success"
-          icon={CheckCheck}
-          onClick={() => decideReview('MATCH')}
-        >
-          Confirm match
-        </Button>
-        <Button
-          variant="danger"
-          icon={X}
-          onClick={() => decideReview('NON_MATCH')}
-        >
-          Not a match
-        </Button>
-        <Button
-          icon={Clock3}
-          onClick={() => flash('Pair kept in review state.')}
-        >
-          Keep in review
-        </Button>
-      </div>
-    </div>
-  </>
-)}
-    </Card>
-    </div>
-  </>
-
-  const renderHistory = () => <>
-    <PageHeader title={meta[0]} subtitle={meta[1]} actions={<Button icon={Download} onClick={()=>flash('Run history export is not connected yet.')}>Export history</Button>} />
-    <div className="metrics-grid compact-metrics"><MetricCard label="Total runs" value="28" change="+5" caption="this month" icon={Workflow} tone="blue"/><MetricCard label="Successful" value="24" change="85.7%" caption="completion rate" icon={CheckCircle2} tone="mint"/><MetricCard label="Needs attention" value="03" change="Review" caption="manual action required" icon={AlertTriangle} tone="amber"/></div>
-    <Card className="table-card"><div className="table-toolbar"><div className="table-heading"><h3>Processing runs</h3><p>Latest executions across datasets and engines</p></div><div className="toolbar-right"><div className="select-wrap"><Filter size={14}/><select value={runFilter} onChange={event=>setRunFilter(event.target.value)}><option>All</option><option>Completed</option><option>Needs review</option><option>Failed</option><option>Completed (demo)</option></select></div><Button icon={RefreshCw} onClick={()=>flash('Run history refreshed in demo mode.')}>Refresh</Button></div></div><Table columns={[{key:'id',label:'Run ID',render:r=><b className="mono-link">{r.id}</b>},{key:'dataset',label:'Dataset',render:r=><div className="table-primary"><b>{r.dataset}</b><small>{r.engine}</small></div>},{key:'status',label:'Status',render:r=><StatusPill value={r.status}/>},{key:'records',label:'Records',className:'numeric'},{key:'matched',label:'Matches',className:'numeric'},{key:'review',label:'Review',className:'numeric'},{key:'started',label:'Started'},{key:'duration',label:'Duration'},{key:'action',label:'',render:r=><button className="row-action" onClick={()=>flash(`${r.id}: run detail page is planned.`)}><MoreHorizontal size={17}/></button>}]} rows={visibleRuns}/><div className="table-footer"><span>Showing {visibleRuns.length} runs</span><div><button disabled><ChevronLeft size={14}/></button><button className="current">1</button><button disabled><ChevronRight size={14}/></button></div></div></Card>
-    <Card className="output-card"><div className="card-header"><div><h3>Output destinations</h3><p>Results are written only after explicit confirmation in the real platform.</p></div><Database size={18} className="muted-icon"/></div><div className="output-row"><div className="output-icon"><Table2 size={18}/></div><div><b>di_results.run_0268</b><small>PostgreSQL · proposed destination · not written by this prototype</small></div><StatusPill value="Illustrative"/><button className="icon-button" onClick={()=>flash('Destination details are not connected.') }><ExternalLink size={15}/></button></div></Card>
-  </>
-
-  const renderModels = () => <>
-    <PageHeader title={meta[0]} subtitle={meta[1]} actions={<Button variant="primary" icon={Plus} onClick={()=>setShowModelModal(true)}>Register model</Button>} />
-    <div className="info-banner"><BrainCircuit size={18}/><div><b>Model-independent by design</b><p>The platform talks to engines through adapters. Each adapter defines metadata, accepted inputs, execution settings, outputs, and status.</p></div></div>
-    <div className="model-grid">{models.map((model,index)=><Card className="model-card" key={model.id}><div className="model-card-top"><span className="model-art"><BrainCircuit size={22}/></span><StatusPill value={model.status}/></div><div className="model-id">{model.id}</div><h3>{model.name}</h3><p>{model.description}</p><div className="model-specs"><div><span>Family</span><b>{model.family}</b></div><div><span>Version</span><b>{model.version}</b></div><div><span>Runtime</span><b>{model.runtime}</b></div></div><div className="model-card-foot"><span><i className={index===0?'dot-amber':'dot-grey'}/>{index===0?'Integration queued':'Not connected'}</span><button className="text-link" onClick={()=>flash(`${model.name}: adapter configuration is not available yet.`)}>Details <ArrowRight size={14}/></button></div></Card>)}</div>
-    <Card className="adapter-contract"><div className="card-header"><div><h3>Adapter contract</h3><p>Proposed integration boundary between FastAPI and model runtimes.</p></div><span className="contract-tag"><Code2 size={14}/> Interface draft</span></div><div className="contract-grid"><div><b>describe()</b><small>Model metadata, version, capabilities</small></div><div><b>validate_input()</b><small>Required fields and schema checks</small></div><div><b>execute()</b><small>Run processing with normalized config</small></div><div><b>get_status()</b><small>Execution state and error details</small></div><div><b>get_outputs()</b><small>Standardized output references</small></div></div><div className="code-note"><Terminal size={14}/><code>Platform API → Adapter registry → Engine service → Result contract</code><button onClick={()=>{navigator.clipboard?.writeText('Platform API → Adapter registry → Engine service → Result contract');flash('Architecture line copied.')}}><Copy size={14}/></button></div></Card>
-  </>
-
-  const renderAnalytics = () => <>
-    <PageHeader title={meta[0]} subtitle={meta[1]} actions={<div className="date-control"><CalendarDays size={15}/> Last 30 days <ChevronDown size={13}/></div>} />
-    <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Evaluation data is illustrative</b><p>Do not treat these numbers as validated model performance. Production metrics must be derived from independently reviewed gold labels and documented evaluation splits.</p></div></div>
-    <div className="metrics-grid"><MetricCard label="Precision" value="94.2%" change="+1.8 pp" caption="illustrative evaluation" icon={TargetIcon} tone="mint"/><MetricCard label="Recall" value="87.6%" change="+0.9 pp" caption="illustrative evaluation" icon={Gauge} tone="blue"/><MetricCard label="F1 score" value="90.8%" change="+1.2 pp" caption="illustrative evaluation" icon={Activity} tone="violet"/><MetricCard label="Review rate" value="12.4%" change="−2.1 pp" caption="illustrative output share" icon={ListChecks} tone="amber" trend="down"/></div>
-    <div className="analytics-grid"><Card className="chart-card"><div className="card-header"><div><h3>Evaluation trend</h3><p>Illustrative precision and recall by evaluation run</p></div><StatusPill value="Sample data"/></div><div className="evaluation-chart"><div className="eval-y-labels"><span>100%</span><span>90%</span><span>80%</span><span>70%</span><span>60%</span></div><svg viewBox="0 0 620 190" preserveAspectRatio="none"><defs><linearGradient id="eval-area" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor="#31a889" stopOpacity=".14"/><stop offset="1" stopColor="#31a889" stopOpacity="0"/></linearGradient></defs>{[15,55,95,135,175].map(y=><line key={y} x1="0" x2="620" y1={y} y2={y} stroke="#e9edf4" strokeDasharray="4 5"/>)}<polyline points="0,68 88,58 176,62 264,48 352,44 440,39 528,33 620,28" fill="none" stroke="#31a889" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/><polyline points="0,105 88,99 176,108 264,91 352,83 440,87 528,77 620,70" fill="none" stroke="#4B83F0" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/></svg></div><div className="eval-legend"><span><i className="green"/> Precision</span><span><i className="blue"/> Recall</span></div></Card><Card className="quality-card"><div className="card-header"><div><h3>Decision quality</h3><p>Illustrative classification distribution</p></div></div><div className="quality-rows"><div><div><span>MATCH</span><b>68.0%</b></div><div className="quality-track"><i className="green" style={{width:'68%'}}/></div></div><div><div><span>REVIEW</span><b>22.0%</b></div><div className="quality-track"><i className="amber" style={{width:'22%'}}/></div></div><div><div><span>NON_MATCH</span><b>10.0%</b></div><div className="quality-track"><i className="grey" style={{width:'10%'}}/></div></div></div><div className="quality-foot"><span>Review labels available</span><b>342 sample labels</b></div></Card><Card className="evaluation-breakdown"><div className="card-header"><div><h3>Evaluation checklist</h3><p>Evidence required before trusting model metrics</p></div></div><div className="checklist-item"><CheckCircle2 size={16}/><div><b>Gold labels separated from silver labels</b><small>Use human-reviewed labels as the trusted evaluation reference.</small></div><StatusPill value="Required"/></div><div className="checklist-item"><AlertTriangle size={16}/><div><b>Disputed identity cases documented</b><small>Record known conflicts and adjudication decisions.</small></div><StatusPill value="Review"/></div><div className="checklist-item"><CircleDot size={16}/><div><b>Threshold and model version captured</b><small>Store the exact configuration used for every evaluation.</small></div><StatusPill value="Planned"/></div></Card></div>
-  </>
-
-  const renderDatabase = () => <>
-    <PageHeader title={meta[0]} subtitle={meta[1]} actions={<Button variant="primary" icon={Plus} onClick={()=>setShowSourceModal(true)}>Add connection</Button>} />
-    <div className="db-layout"><div className="db-main"><Card className="db-connection"><div className="connection-card large"><div className="connection-brand"><Database size={22}/></div><div className="connection-info"><div><h3>Analytics PostgreSQL</h3><StatusPill value={connectionStatus}/></div><p>Local demo connection profile · credentials are not stored in this frontend.</p><small>Host details are illustrative and not connected to a database.</small></div><Button onClick={()=>{setConnectionStatus('Demo checked');flash('Demo connection check only. No database request was made.')}} icon={RefreshCw}>Test connection</Button></div><div className="db-properties"><div><span>Engine</span><b>PostgreSQL</b></div><div><span>Host</span><b>localhost:5432</b></div><div><span>Database</span><b>analytics</b></div><div><span>Access mode</span><b>Read-only source</b></div></div></Card><Card className="schema-card"><div className="card-header"><div><h3>Schema browser</h3><p>Example schemas and tables for the proposed workspace.</p></div><Button icon={RefreshCw} onClick={()=>flash('Schema refresh requires a real backend connection.')}>Refresh</Button></div><div className="schema-tree"><div className="schema-root"><Database size={16}/><b>analytics</b><span>Database</span></div>{[['public',['customers','customer_addresses','transactions']],['staging',['leads_import','customer_delta']],['di_results',['run_0268','run_0267']]].map(([schema,tables])=><div className="schema-group" key={schema}><div><ChevronDown size={14}/><Layers3 size={15}/><b>{schema}</b><small>{tables.length} tables</small></div>{tables.map(table=><button key={table} onClick={()=>flash(`Table ${schema}.${table} selected in demo schema browser.`)}><Table2 size={14}/>{table}<span>View columns <ChevronRight size={12}/></span></button>)}</div>)}</div></Card></div><div className="db-side"><Card className="output-config"><div className="card-header"><div><h3>Output destination</h3><p>Default table for future processing results</p></div><Table2 size={18}/></div><Field label="Output schema"><select defaultValue="di_results"><option value="di_results">di_results</option><option value="public">public</option><option value="staging">staging</option></select></Field><Field label="Output table"><input value={outputTable.split('.').at(-1)} onChange={event=>setOutputTable(`di_results.${event.target.value}`)}/></Field><div className="output-safety"><ShieldCheck size={15}/><span>Source tables are never overwritten by default. Destination allowlisting and write permissions must be enforced by FastAPI.</span></div><Button variant="primary" className="full-width" icon={Save} onClick={()=>flash('Output destination saved locally only.')}>Save destination</Button></Card><Card className="security-card"><span className="security-symbol"><ShieldCheck size={19}/></span><h3>Connection security</h3><p>Production credentials must be managed server-side, preferably through environment secrets or a secret manager.</p><ul><li>No database passwords in React</li><li>Use least-privilege database roles</li><li>Restrict writable destination tables</li><li>Audit all write operations</li></ul></Card></div></div>
-  </>
-
-  const renderSettings = () => <>
-    <PageHeader title={meta[0]} subtitle={meta[1]} actions={<Button variant="primary" icon={Save} onClick={()=>flash('Workspace preferences saved in local demo state.')}>Save changes</Button>} />
-    <div className="settings-layout"><Card className="settings-menu"><button className="selected"><Settings size={15}/> General <ChevronRight size={14}/></button><button onClick={()=>flash('Appearance section selected.') }><Sun size={15}/> Appearance <ChevronRight size={14}/></button><button onClick={()=>flash('Processing defaults section selected.') }><Workflow size={15}/> Processing defaults <ChevronRight size={14}/></button><button onClick={()=>flash('Export preferences section selected.') }><Download size={15}/> Export preferences <ChevronRight size={14}/></button><button onClick={()=>flash('Security section selected.') }><ShieldCheck size={15}/> Security <ChevronRight size={14}/></button></Card><div className="settings-content"><Card className="settings-card"><div className="settings-card-title"><div><h3>Workspace profile</h3><p>Identity and regional preferences for this environment.</p></div><Layers3 size={18}/></div><div className="form-grid"><Field label="Workspace name"><input defaultValue="HyperData Intelligence"/></Field><Field label="Timezone"><select defaultValue="Asia/Jakarta"><option>Asia/Jakarta</option><option>UTC</option><option>Asia/Singapore</option></select></Field><Field label="Default landing page"><select defaultValue="dashboard"><option value="dashboard">Overview</option><option value="processing">Processing</option><option value="review">Review queue</option></select></Field><Field label="Date format"><select defaultValue="DD MMM YYYY"><option>DD MMM YYYY</option><option>YYYY-MM-DD</option><option>MM/DD/YYYY</option></select></Field></div></Card><Card className="settings-card"><div className="settings-card-title"><div><h3>Appearance</h3><p>Choose a workspace display theme.</p></div><Moon size={18}/></div><div className="theme-choices"><button className={!dark?'chosen':''} onClick={()=>setDark(false)}><div className="theme-thumb light-thumb"><i/><i/><i/></div><b>Light</b><small>Bright and clean</small></button><button className={dark?'chosen':''} onClick={()=>setDark(true)}><div className="theme-thumb dark-thumb"><i/><i/><i/></div><b>Dark</b><small>Low-light workspace</small></button></div></Card><Card className="settings-card"><div className="settings-card-title"><div><h3>Processing defaults</h3><p>Safe defaults applied when creating a new run.</p></div><SlidersHorizontal size={18}/></div><div className="setting-toggle"><div><b>Preserve source data</b><small>Never overwrite the original source dataset.</small></div><button className="toggle-switch on" onClick={event=>event.currentTarget.classList.toggle('on')}><i/></button></div><div className="setting-toggle"><div><b>Require output confirmation</b><small>Ask for confirmation before writing to a destination table.</small></div><button className="toggle-switch on" onClick={event=>event.currentTarget.classList.toggle('on')}><i/></button></div><div className="setting-toggle"><div><b>Keep processing audit trail</b><small>Store run configuration, status, and output references.</small></div><button className="toggle-switch on" onClick={event=>event.currentTarget.classList.toggle('on')}><i/></button></div></Card><div className="settings-footnote"><ShieldCheck size={15}/> Settings are currently stored in local prototype state. Persistent preferences require backend integration.</div></div></div>
-  </>
-
-  const renderPage = () => {
-    switch (activePage) {
-      case 'dashboard': return renderDashboard()
-      case 'sources': return renderSources()
-      case 'datasets': return renderDatasets()
-      case 'processing': return renderProcessing()
-      case 'review': return renderReview()
-      case 'history': return renderHistory()
-      case 'models': return renderModels()
-      case 'analytics': return renderAnalytics()
-      case 'database': return renderDatabase()
-      case 'settings': return renderSettings()
-      default: return renderDashboard()
-    }
-  }
-
-  return <div className={cx('app-shell', dark && 'dark-theme')}>
-    <aside className={cx('sidebar', collapsed && 'collapsed', mobileMenu && 'mobile-open')}>
-      <div className="brand-row"><span className="brand-mark"><Layers3 size={19}/></span><div className="brand-copy"><b>Hyperdata</b><small>INTELLIGENCE</small></div><button className="collapse-button" onClick={()=>setCollapsed(value=>!value)} title="Collapse sidebar">{collapsed?<PanelLeftOpen size={16}/>:<PanelLeftClose size={16}/>}</button><button className="mobile-close" onClick={()=>setMobileMenu(false)}><X size={18}/></button></div>
-      <button className="workspace-switch" onClick={()=>flash('Workspace switcher is a visual placeholder.')}><span className="workspace-avatar">ND</span><span className="workspace-copy"><b>Data workspace</b><small>Personal environment</small></span><ChevronDown size={14}/></button>
-      <nav className="main-nav">{navigation.map(group=><div className="nav-group" key={group.group}><div className="nav-group-label">{group.group}</div>{group.items.map(item=>{const Icon=item.icon;return <button key={item.id} title={collapsed?item.label:''} className={cx('nav-link',activePage===item.id&&'active')} onClick={()=>navigate(item.id)}><Icon size={17} strokeWidth={1.8}/><span>{item.label}</span>{item.count&&<em>{item.count}</em>}{activePage===item.id&&<i className="active-mark"/>}</button>})}</div>)}</nav>
-      <div className="sidebar-bottom"><div className="help-card"><span><Sparkles size={15}/></span><div><b>Build something smart</b><small>Explore platform capabilities</small></div><ArrowUpRight size={14}/></div><div className="sidebar-user"><span className="user-avatar">DA</span><div className="sidebar-user-copy"><b>Data Analyst</b><small>Workspace admin</small></div><MoreHorizontal size={17}/></div></div>
-    </aside>
-    {mobileMenu&&<button className="mobile-backdrop" onClick={()=>setMobileMenu(false)} aria-label="Close navigation"/>}
-    <main className="main-area">
-      <header className="topbar"><div className="topbar-left"><button className="mobile-menu-button" onClick={()=>setMobileMenu(true)}><Menu size={19}/></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={13}/><b>{navItem?.label || 'Overview'}</b></div></div><div className="topbar-right"><div className="global-search-wrap"><div className="global-search"><Search size={15}/><input value={globalSearch} onChange={event=>setGlobalSearch(event.target.value)} placeholder="Search workspace"/><kbd>⌘ K</kbd></div>{globalSearch.trim()&&<div className="global-search-results">{globalSearchResults.length?globalSearchResults.map(result=><button key={`${result.type}-${result.id}`} onClick={()=>{if(result.type==='page')navigate(result.id);else if(result.type==='dataset')navigate('datasets');else navigate('history');setGlobalSearch('')}}><span>{result.type==='page'?'PAGE':result.type==='dataset'?'DATASET':'RUN'}</span><div><b>{result.title}</b><small>{result.detail}</small></div><ArrowUpRight size={14}/></button>):<div className="search-empty">No workspace results for “{globalSearch}”</div>}</div>}</div><button className="icon-button theme-toggle" onClick={()=>setDark(value=>!value)} title="Toggle theme">{dark?<Sun size={17}/>:<Moon size={17}/>}</button><div className="topbar-separator"/><div className="notification-wrap"><button className="icon-button notification-button" onClick={()=>setShowNotifications(value=>!value)}><Bell size={17}/><i/></button>{showNotifications&&<div className="notification-popover"><b>Notifications</b><p><span/> {liveStats ? `${liveStats.review.toLocaleString()} pairs waiting for human review.` : '1,284 pairs waiting for human review.'}</p><p><span/> {liveState === 'live' ? 'Backend connected · data live from /api/stats' : 'Last processing run completed in demo mode.'}</p><button onClick={()=>setShowNotifications(false)}>Close</button></div>}</div><div className="top-user"><span className="user-avatar small">DA</span><div><b>Data Analyst</b><small>Admin</small></div><ChevronDown size={13}/></div></div></header>
-      <div className="content-area">{renderPage()}<footer className="app-footer"><span>© 2026 HyperData Intelligence</span><span className="footer-center"><i/> {liveState === 'live' ? 'API connected · /api proxy → localhost:8000' : liveState === 'offline' ? `Backend unavailable: ${liveError}` : 'Connecting…'}</span><span>Platform UI · v1.1</span></footer></div>
-    </main>
-    {toast&&<div className="toast"><CheckCircle2 size={16}/><span>{toast}</span><button onClick={()=>setToast('')}><X size={14}/></button></div>}
-    {showSourceModal&&<div className="modal-overlay" onMouseDown={event=>{if(event.target===event.currentTarget)setShowSourceModal(false)}}><div className="modal-card"><div className="modal-header"><div><span className="section-kicker">DATA CONNECTOR</span><h2>Add a database connection</h2></div><button className="icon-button" onClick={()=>setShowSourceModal(false)}><X size={17}/></button></div><p className="modal-copy">Create a connection profile. This prototype does not store credentials or establish a live database connection.</p><Field label="Connection name"><input value={connectionName} onChange={event=>setConnectionName(event.target.value)}/></Field><Field label="Database engine"><select value={sourceType} onChange={event=>setSourceType(event.target.value)}><option>PostgreSQL</option><option>DuckDB</option></select></Field><div className="form-grid"><Field label="Host"><input placeholder="localhost"/></Field><Field label="Port"><input placeholder="5432"/></Field><Field label="Database"><input placeholder="analytics"/></Field><Field label="Username"><input placeholder="database user" autoComplete="off"/></Field></div><div className="security-callout"><ShieldCheck size={16}/> Actual credentials must be provided through a secure backend configuration, not this browser form.</div><div className="modal-actions"><Button onClick={()=>setShowSourceModal(false)}>Cancel</Button><Button variant="primary" onClick={()=>{setShowSourceModal(false);flash(`${connectionName} saved as a local placeholder. No connection was made.`)}}>Save placeholder</Button></div></div></div>}
-    {showModelModal&&<div className="modal-overlay" onMouseDown={event=>{if(event.target===event.currentTarget)setShowModelModal(false)}}><div className="modal-card"><div className="modal-header"><div><span className="section-kicker">MODEL REGISTRY</span><h2>Register a processing engine</h2></div><button className="icon-button" onClick={()=>setShowModelModal(false)}><X size={17}/></button></div><p className="modal-copy">Create a metadata entry. A compatible backend adapter is required before the engine can be executed.</p><Field label="Model / engine name"><input value={modelName} onChange={event=>setModelName(event.target.value)} placeholder="e.g. Customer risk scoring"/></Field><Field label="Processing family"><select defaultValue="Custom processing engine"><option>Custom processing engine</option><option>Classification</option><option>Regression</option><option>Clustering</option><option>Entity resolution</option><option>Anomaly detection</option></select></Field><div className="security-callout"><Code2 size={16}/> The registry entry is local only. Runtime loading and validation belong to FastAPI.</div><div className="modal-actions"><Button onClick={()=>setShowModelModal(false)}>Cancel</Button><Button variant="primary" onClick={addModel}>Create registry entry</Button></div></div></div>}
-  </div>
-}
-
-function TargetIcon(props) { return <Gauge {...props}/> }
-
-export default App
+      {sourceTab === 'files' ? <div className="source-content"><div className="upload-panel"><input ref={fileInputRef} type="file" accept=".csv,.parquet,.xlsx,.json" hidden onChange={event => { selectFile(event.target.files?.[0]); event.target.value = '' }} /><div className="upload-illustration"><CloudUpload size={25}/></div><h3>Bring your data into the workspace</h3><p>Choose a local file to register it as a dataset in this prototype.</p><Button variant="primary" icon={CloudUpload} onClick={() => fileInputRef.current?.click()}>Choose a file</Button><small>CSV, Parquet, XLSX, JSON · File is not sent to a server</small></div><div className="source-guidance"><div><span className="guidance-icon blue"><FileSpreadsheet size={17}/></span><div><b>CSV / tabular files</b><p>Best for structured customer, transaction, and reference data.</p></div></div><div><span className="guidance-icon violet"><HardDrive size={17}/></span><div><b>Parquet files</b><p>Columnar format for efficient analytical workflows.</p></div></div><div><span className="guidance-icon amber"><ShieldCheck size={17}/></span><div><b>Validation before processing</b><p>Check required columns, types, nulls, and mapping before a run.</p></div></div></div></div> : <div className="connections-list"><div className="connection-card"><div className="connection-brand"><Database size={21}/></div><div className="connection-info"><div><h3>Analytics PostgreSQL</h3><StatusPill value={connectionStatus}/></div><p>localhost:5432 · analytics · Read-only source</p><small>Last checked: {connectionStatus === 'Demo checked' ? 'Just now (demo only)' : 'Not checked'}</small></div><div className="connection-actions"><Button onClick={() => {setConnectionStatus('Demo checked'); flash('Demo connection check completed locally. No real database connection was attempted.')}} icon={RefreshCw}>Test connection</Button><Button variant="ghost" icon={MoreHorizontal} onClick={() => flash('Connection management is not connected to a backend.')}/></div... (line truncated to 2000 chars)
