@@ -118,9 +118,9 @@ function MiniBars({ values }) {
 }
 
 const activityRanges = {
-  '24h': { days: 1, interval: 'hour', label: 'Last 24 hours' },
   '7d': { days: 7, interval: 'day', label: 'Last 7 days' },
   '30d': { days: 30, interval: 'day', label: 'Last 30 days' },
+  '365d': { days: 365, interval: 'day', label: 'Last 365 days' },
 }
 
 
@@ -527,7 +527,7 @@ function App() {
   const [activityTrendMeta, setActivityTrendMeta] = useState(null)
   const [activityTrendLoading, setActivityTrendLoading] = useState(false)
   const [activityTrendError, setActivityTrendError] = useState('')
-  const [trendRange, setTrendRange] = useState('24h')
+  const [trendRange, setTrendRange] = useState('7d')
   const [trendRefresh, setTrendRefresh] = useState(0)
   const activityTrendRequest = useRef(0)
   const [outputDestinations, setOutputDestinations] = useState([])
@@ -565,7 +565,6 @@ function App() {
   const [settingsError, setSettingsError] = useState('')
   const [refreshTick, setRefreshTick] = useState(0)
 
-  // Auto-refresh data every 5 seconds when on a relevant page
   useEffect(() => {
     const refreshData = async () => {
       try {
@@ -580,8 +579,10 @@ function App() {
         }
         if (activePage === 'models') {
           loadModelData()
-          const versions = await dedupApi.getModelVersions()
-          setModelVersions(versions)
+          if (retrainStatus !== 'running') {
+            const s = await dedupApi.getRetrainStatus().catch(() => null)
+            if (s?.status === 'running' || s?.running) setRetrainStatus('running')
+          }
         }
         if (activePage === 'review' && !selectedReview) {
           loadReviewQueue(1, false)
@@ -596,13 +597,23 @@ function App() {
             setRetrainLog(prev => prev + res.text)
             retrainOffset.current = res.size
           }
-          if (!res.running) {
+          const statusPayload = res.status || {}
+          const done = !res.running || ['completed', 'failed'].includes(statusPayload.status)
+          if (done) {
+            const finalStatus = statusPayload.status || (res.running ? 'running' : 'completed')
             setRetrainStatus(null)
             loadModelData()
+            loadEvaluation().catch(() => {})
+            dedupApi.getStats().then(setLiveStats).catch(() => {})
+            if (finalStatus === 'completed') {
+              flash(statusPayload.version ? `Retrain selesai. Model aktif: ${statusPayload.version}` : 'Retrain selesai.')
+            } else if (finalStatus === 'failed') {
+              flash(`Retrain gagal: ${statusPayload.error || 'Cek retrain log.'}`)
+            }
           }
         }
       } catch (e) {
-        // silently ignore errors to avoid flicker
+        
       }
     }
     const id = setInterval(refreshData, 5000)
@@ -663,9 +674,16 @@ function App() {
       const items = (payload.jobs || []).map(job => ({
         id: job.id,
         dataset: job.dataset_name || job.dataset_id || 'Dataset unavailable',
+        dataset_source: job.dataset_source || '—',
         started: job.created_at ? new Date(job.created_at).toLocaleString() : 'Timestamp unavailable',
+        completed: job.completion_time ? new Date(job.completion_time).toLocaleString() : '—',
         duration: job.duration || '—',
         status: job.status || 'Unknown',
+        match_count: job.match_count,
+        review_count: job.review_count,
+        non_match_count: job.non_match_count,
+        decision_counts_source: job.decision_counts_source || 'unavailable',
+        model_version: job.model_version || '—',
       }))
       setRuns(current => append ? [...current, ...items] : items)
       setRunRegistryTotal(Number(payload.total) || items.length)
@@ -755,6 +773,7 @@ function App() {
         dedupApi.getDatabaseTables(),
       ])).then(([status, tables]) => {
         setDatabaseStatus(status)
+        setConnectionStatus(status?.status === 'connected' ? 'Connected' : 'Unavailable')
         setDatabaseTables(tables.tables || [])
         setDatabaseIngestibleTables(tables.ingestible_tables || [])
       }).catch(() => {
@@ -904,9 +923,7 @@ function App() {
         dedupApi.getModelVersions().catch(() => []),
         dedupApi.getModelInfo().catch(() => null),
       ])
-      const versions = Array.isArray(versionsRes) ? versionsRes : []
-      const sorted = [...versions].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
-      setModelVersions(sorted)
+      setModelVersions(Array.isArray(versionsRes) ? versionsRes : [])
       setModelInfo(infoRes || null)
     } catch (e) {
       flash(`Failed to load model data: ${e.message || e}`)
@@ -1564,24 +1581,38 @@ function App() {
               </div>
               <div className="connection-info">
                 <div>
-                  <h3>Analytics PostgreSQL</h3>
-                  <StatusPill value={connectionStatus} />
+                  <h3>Supabase PostgreSQL</h3>
+                  <StatusPill value={databaseStatus?.status === "connected" ? "Connected" : "Unavailable"} />
                 </div>
-                <p>localhost:5432 · analytics · Read-only source</p>
+                <p>Supabase PostgreSQL · schema public · Read-only API inspection</p>
+
                 <small>
                   Last checked:{" "}
-                  {connectionStatus === "Demo checked"
-                    ? "Just now (demo only)"
-                    : "Not checked"}
+                  {["Connected", "Unavailable"].includes(connectionStatus)
+                    ? "Baru saja (via backend)"
+                    : connectionStatus === "Testing..."
+                      ? "Sedang diuji..."
+                      : "Belum diuji"}
                 </small>
               </div>
               <div className="connection-actions">
                 <Button
-                  onClick={() => {
-                    setConnectionStatus("Demo checked");
-                    flash(
-                      "Demo connection check completed locally. No real database connection was attempted.",
-                    );
+                  onClick={async () => {
+                    try {
+                      const [status, tables] = await Promise.all([
+                        dedupApi.getDatabaseStatus(),
+                        dedupApi.getDatabaseTables(),
+                      ]);
+                      setDatabaseStatus(status);
+                      setDatabaseTables(tables.tables || []);
+                      setDatabaseIngestibleTables(tables.ingestible_tables || []);
+                      setConnectionStatus(status.status === "connected" ? "Connected" : "Unavailable");
+                      flash(status.status === "connected" ? "Supabase PostgreSQL connected." : "Supabase connection unavailable.");
+                    } catch (error) {
+                      setConnectionStatus("Unavailable");
+                      setDatabaseStatus({ status: 'unavailable', table_count: 0 });
+                      flash(`Supabase check failed: ${error.message || error}`);
+                    }
                   }}
                   icon={RefreshCw}
                 >
@@ -1590,11 +1621,7 @@ function App() {
                 <Button
                   variant="ghost"
                   icon={MoreHorizontal}
-                  onClick={() =>
-                    flash(
-                      "Connection management is not connected to a backend.",
-                    )
-                  }
+                  onClick={() => flash("Password tidak disimpan di browser. Untuk deploy, simpan di env/secret manager backend.")}
                 />
               </div>
             </div>
@@ -2578,8 +2605,16 @@ function App() {
           columns={[
             { key: "id", label: "Run ID" },
             { key: "dataset", label: "Dataset" },
+            { key: "dataset_source", label: "Sumber" },
             { key: "status", label: "Status" },
             { key: "started", label: "Started" },
+            { key: "completed", label: "Completed" },
+            { key: "duration", label: "Duration" },
+            { key: "match_count", label: "MATCH", render: (row) => row.match_count != null ? String(row.match_count) : '—' },
+            { key: "review_count", label: "REVIEW (run)", render: (row) => row.review_count != null ? String(row.review_count) : '—' },
+            { key: "non_match_count", label: "NON_MATCH", render: (row) => row.non_match_count != null ? String(row.non_match_count) : '—' },
+            { key: "decision_counts_source", label: "Counts Source", render: (row) => row.decision_counts_source || '—' },
+            { key: "model_version", label: "Model", render: (row) => row.model_version || '—' },
           ]}
           rows={runs}
           empty={runRegistryError || (runRegistryLoading ? 'Loading run history…' : 'No run history available from backend')}
@@ -2756,7 +2791,9 @@ function App() {
     const evaluationDetail = evaluationError || (evaluation?.status === 'error' ? evaluation.detail : '')
     return <>
       <PageHeader title={meta[0]} subtitle={meta[1]} actions={<div className="date-control"><CalendarDays size={15}/> All available data</div>} />
-      <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Evaluation metrics sementara dinonaktifkan</b><p>Prediction counts tetap tersedia di kartu Prediction decisions.</p></div></div>
+      {!evaluated && (
+        <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Evaluation belum siap</b><p>{evaluation?.detail || 'Pastikan retrain selesai, prediction tersedia, dan gold labels cocok dengan prediction.'}</p></div></div>
+      )}
       <div className="metrics-grid">
         <MetricCard label="Precision" value={metricValue(evaluation?.precision)} change={evaluated ? `${evaluation.evaluation_samples} pasangan` : 'Belum dievaluasi'} caption={evaluated ? evaluation.gold_source : 'menunggu'} icon={TargetIcon} tone="mint"/>
         <MetricCard label="Recall" value={metricValue(evaluation?.recall)} change={evaluated ? `${evaluation.confusion_matrix?.fn || 0} false negative` : 'Belum dievaluasi'} caption={evaluated ? evaluation.prediction_source : 'menunggu '} icon={Gauge} tone="blue"/>
@@ -2765,7 +2802,7 @@ function App() {
       </div>
       <div className="analytics-grid">
         <Card className="chart-card">
-          <div className="card-header"><div><h3>Evaluation trend</h3><p>{evaluated ? `${evaluation.prediction_source} dibanding ${evaluation.gold_source}` : evaluationPlaceholder ? 'Perbandingan sementara dinonaktifkan' : 'Menunggu hasil evaluasi'}</p></div><StatusPill value={evaluated ? 'Evaluated' : evaluationPlaceholder ? 'Placeholder' : evaluation?.status || 'Unavailable'}/></div>
+          <div className="card-header"><div><h3>Evaluation trend</h3><p>{evaluated ? `${evaluation.prediction_source} dibanding ${evaluation.gold_source}` : evaluation?.detail || 'Menunggu hasil evaluasi'}</p></div><StatusPill value={evaluated ? 'Evaluated' : evaluation?.status || 'Unavailable'}/></div>
           {evaluationLoading && <div className="empty-state small-empty"><span>Memuat evaluasi dari /api/evaluation...</span></div>}
           {!evaluationLoading && evaluationDetail && (
             <div className="empty-state small-empty"><SearchX size={20}/><b>Evaluasi gagal</b><span>{evaluationDetail}</span><Button onClick={loadEvaluation}>Coba lagi</Button></div>
@@ -2773,8 +2810,8 @@ function App() {
           {!evaluationLoading && !evaluationDetail && evaluated && evaluation.version_trend?.length > 0 && (
             <div className="quality-rows">{evaluation.version_trend.map(item => <div key={item.version}><div><span>{item.version}</span><b>Decision rates</b></div><div className="quality-track"><i style={{width:`${(item.decision_rates.MATCH || 0) * 100}%`}}/></div></div>)}</div>
           )}
-          {!evaluationLoading && !evaluationDetail && evaluationPlaceholder && (
-            <div className="empty-state small-empty"><b>Evaluation trend belum tersedia</b><span>Perbandingan sementara dinonaktifkan.</span></div>
+          {!evaluationLoading && !evaluationDetail && !evaluated && (
+            <div className="empty-state small-empty"><b>Evaluation belum tersedia</b><span>{evaluation?.detail || 'Prediction/gold labels belum siap atau belum cocok.'}</span></div>
           )}
           {!evaluationLoading && !evaluationDetail && evaluated && !evaluation.version_trend?.length && (
             <div className="empty-state small-empty"><b>Tidak ada data trend evaluasi</b><span>Belum ada versi model yang tersimpan.</span></div>
@@ -2978,8 +3015,11 @@ function App() {
                           onClick={() => importSupabaseTable(table)}
                         >
                           <CloudUpload size={13} />
-                          {supabaseIngestingTable === table ? 'Importing…' : 'Import dataset'}
+                          {supabaseIngestingTable === table ? 'Importing…' : 'Use for processing'}
                         </button>
+                      )}
+                      {['master_customer_current', 'entity_map', 'entity_membership', 'entity_conflict', 'dedup_outputs', 'review_queue_records'].includes(table) && (
+                        <small title="Tabel hasil sistem. Tidak boleh dipakai ulang sebagai input deduplikasi.">Output system</small>
                       )}
                     </div>
 
@@ -3462,7 +3502,7 @@ function App() {
                   >
                     <Icon size={17} strokeWidth={1.8} />
                     <span>{item.label}</span>
-                    {(item.id === 'review' ? reviewQueueTotal > 0 : item.count) && <em>{item.id === 'review' ? reviewQueueTotal.toLocaleString() : item.count}</em>}
+                    {(item.id === 'review' ? (liveStats?.review ?? reviewQueueTotal) > 0 : item.count) && <em>{item.id === 'review' ? (liveStats?.review ?? reviewQueueTotal).toLocaleString() : item.count}</em>}
                     {activePage === item.id && <i className="active-mark" />}
                   </button>
                 );

@@ -12,28 +12,28 @@ Sistem menemukan kemungkinan duplikasi customer melalui **probabilistic record l
 |---|---|---|
 | Jalankan | `npm run dev` di `nexus-data-intelligence-live/` (port 5174) + FastAPI (port 8000) | `streamlit run app.py` (port 8501) |
 | Teknologi | Vite + React + FastAPI + Supabase | Python Streamlit native |
-| Navigasi | SPA, sidebar kiri, satu halaman | Multi-halaman via `st.navigation()` |
+| Navigasi | 11 halaman di 4 grup: WORKSPACE (Overview, Data sources, Datasets), OPERATIONS (Processing, Review queue, Entity management, Run history), INTELLIGENCE (Model registry, Evaluation), ADMINISTRATION (Database, Settings) | Multi-halaman via `st.navigation()` |
 | Retraining | Ada di menu **Model registry** (retrain, rollback, daftar versi) | Halaman **Retrain** lengkap dengan sweep threshold |
-| Batch prediction | Ada (via API, dari menu Processing) | Halaman **Batch** |
+| Batch prediction | Ada (via API, dari menu Processing) | Tidak ada di UI (via API) |
 | Gaps / unlinked records | Tidak ada | Ada (halaman **Gaps**) |
 | Database ingest | Via API (`/api/database/*`, Supabase) | Langsung connect psycopg2 |
 | Entity management | Menu **Entity management** (Supabase) | Halaman **Master** |
-| Retrain dari UI | `POST /api/model/retrain` | `python -m src.run_all` |
-| Rollback model | `POST /api/model/rollback` | Klik di halaman Retrain |
+| Retrain dari UI | `POST /api/model/retrain` (melalui UI Model registry) | `python -m src.run_all` (dari halaman Retrain) |
+| Rollback model | `POST /api/model/rollback` (melalui UI Model registry) | Klik di halaman Retrain |
 
 ---
 
 ## Menjalankan aplikasi
 
-### Prasyarat
+### requirements
 
 - Python 3.11+
 - Dependensi pada `requirements.txt`
-- Dataset CSV dengan minimal `record_id`, `first_name`, `last_name`
-- Docker hanya diperlukan untuk fitur PostgreSQL/database lokal. Analisis CSV/Supabase tidak wajib.
+- Dataset CSV dengan minimal sementara`record_id`, `first_name`, `last_name`. ke depannya bisa dilakukan penyesuaian.
+- Docker hanya diperlukan untuk fitur PostgreSQL/database lokal. Analisis CSV/Supabase wajib tes dengan database.
 - `.env` di root berisi konfigurasi backend dari `.env.example`; jangan commit file `.env`.
 - Supabase Auth/API perlu `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, dan UUID pengguna yang diizinkan pada `NEXUS_ALLOWED_USER_IDS` saat di-host.
-- Untuk development lokal, `NEXUS_LOCAL_DEV_AUTH=true` membolehkan request tanpa login hanya dari loopback; matikan untuk deployment.
+- Untuk development lokal, `NEXUS_LOCAL_DEV_AUTH=true` membolehkan request tanpa login hanya dari loopback.
 - Operasi Supabase oleh backend perlu `SUPABASE_DATABASE_URL` dan `SUPABASE_PASSWORD`.
 - Profil PostgreSQL perlu `NEXUS_CONNECTION_ENCRYPTION_KEY` dan host dalam `NEXUS_DATABASE_ALLOWED_HOSTS`.
 
@@ -66,7 +66,7 @@ Buka `http://localhost:5174`.
 - Vite proxy meneruskan semua request `/api/*` dan `/health` ke `http://localhost:8000`.
 - UI tidak meminta login. Dalam development lokal, backend mengizinkan loopback hanya bila `NEXUS_LOCAL_DEV_AUTH=true`; akses dari host lain tetap memerlukan bearer token Supabase dan allowlist UUID. Jangan aktifkan bypass lokal saat deployment.
 - Jika Supabase tidak dikonfigurasi, endpoint Supabase balas 503 — fitur lokal tetap jalan.
-- Persistensi review memerlukan migrasi `supabase/migrations/20260705000000_nexus_review_decision_audit.sql`.
+- Persistensi review memerlukan migrasi `supabase/migrations/20260705000000_nexus_review_decision_audit.sql` dan `supabase/migrations/20261202000000_drop_dedup_outputs_customer_fks.sql`.
 - Buat kunci Fernet untuk profil PostgreSQL dengan `.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` dan simpan hasilnya pada `NEXUS_CONNECTION_ENCRYPTION_KEY`.
 
 ### Menjalankan Streamlit
@@ -211,4 +211,4 @@ Untuk demo lokal tanpa PostgreSQL, cukup siapkan Supabase atau file lokal.
 
 ## Catatan keamanan
 
-Jangan commit `.env`, password, token, atau data customer sensitif. Periksa `git status` sebelum commit dan push.
+Jangan commit `.env`, password, token, atau data customer sensitif. Pastikan `DEDUP_API_KEY` disediakan di environment sebelum menjalankan `docker compose up`. Periksa `git status` sebelum commit dan push.

@@ -165,6 +165,8 @@ export const dedupApi = {
   getRetrainLog: (offset = 0) =>
     apiRequest(`/api/model/retrain/log?offset=${offset}`),
 
+  getRetrainStatus: () => apiRequest('/api/model/retrain/status'),
+
   startRetrain: (payload = {}) =>
     apiRequest('/api/model/retrain', {
       method: 'POST',
@@ -175,6 +177,12 @@ export const dedupApi = {
     apiRequest('/api/model/rollback', {
       method: 'POST',
       body: JSON.stringify({ version }),
+    }),
+
+  testConnection: (payload = {}) =>
+    apiRequest('/api/connections/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   getSupabaseEntities: (limit = 50) =>

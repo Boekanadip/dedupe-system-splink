@@ -178,6 +178,7 @@ DATASET_UPLOAD_DIR = PROJECT_ROOT / "data" / "uploads"
 DATASET_REGISTRY_PATH = PROJECT_ROOT / "data" / "dataset_registry.json"
 DATASET_REGISTRY_LOCK = threading.RLock()
 JOB_REGISTRY_PATH = PROJECT_ROOT / "data" / "job_registry.json"
+JOB_REGISTRY_LOCK = threading.RLock()
 WORKSPACE_SETTINGS_PATH = PROJECT_ROOT / "data" / "workspace_settings.json"
 WORKSPACE_SETTINGS_LOCK = threading.RLock()
 OUTPUT_DESTINATIONS_PATH = PROJECT_ROOT / "data" / "output_destinations.json"
@@ -460,6 +461,101 @@ def read_job_registry():
         return registry if isinstance(registry, dict) else {"jobs": []}
     except (json.JSONDecodeError, OSError):
         return {"jobs": []}
+
+
+def write_job_registry(registry):
+    """Tulis job registry secara atomik agar file tidak korup saat run bersamaan."""
+    import json
+    with JOB_REGISTRY_LOCK:
+        JOB_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = JOB_REGISTRY_PATH.with_suffix(".tmp.json")
+        tmp.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+        os.replace(tmp, JOB_REGISTRY_PATH)
+
+
+def infer_dataset_source(dataset_id: str) -> str:
+    prefix = str(dataset_id or "").split("-")[0].upper()
+    return "supabase" if prefix == "SB" else "file"
+
+
+def _duration_seconds(value) -> float | None:
+    raw = str(value or "").strip().lower().replace("detik", "s").replace("seconds", "s")
+    match = re.search(r"(\d+(?:\.\d+)?)\s*s", raw)
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def _verified_predictions_meta(job):
+    """Meta parquet hanya dipakai jika job_id-nya sama dengan run ini."""
+    import json
+    meta_path = PREDICTIONS_PATH.with_suffix(PREDICTIONS_PATH.suffix + ".meta.json")
+    if not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    if str(meta.get("job_id") or "") != str(job.get("id") or ""):
+        return None
+    if str(meta.get("source") or "") != str(job.get("dataset_id") or ""):
+        return None
+    return meta
+
+
+def enrich_job_for_api(job):
+    """
+    Tambahkan field turunan untuk response API saja.
+    Tidak pernah menulis balik ke registry, karena registry adalah sumber kebenaran.
+    """
+    result = dict(job)
+    result.setdefault("id", "")
+    result.setdefault("dataset_name", job.get("run_name") or job.get("dataset_id") or "Dataset tidak dikenal")
+    result.setdefault("dataset_source", infer_dataset_source(job.get("dataset_id", "")))
+    result.setdefault("status", "Unknown")
+    result.setdefault("created_at", None)
+    result.setdefault("started_at", job.get("created_at"))
+    result.setdefault("completion_time", None)
+    result.setdefault("duration", "—")
+
+    started = result.get("started_at") or result.get("created_at")
+    seconds = _duration_seconds(result.get("duration"))
+    if started and seconds is not None and not result.get("completion_time"):
+        try:
+            parsed = datetime.fromisoformat(str(started).replace("Z", "+00:00"))
+            result["completion_time"] = (parsed + timedelta(seconds=seconds)).isoformat()
+        except ValueError:
+            pass
+
+    recorded_counts = all(
+        key in job and job[key] is not None
+        for key in ("match_count", "review_count", "non_match_count")
+    )
+    if recorded_counts:
+        result["decision_counts_source"] = "recorded"
+    else:
+        meta = _verified_predictions_meta(job)
+        predictions = get_predictions() if meta else None
+        if predictions is not None and "decision" in predictions.columns:
+            counts = predictions["decision"].value_counts()
+            result["match_count"] = int(counts.get("MATCH", 0))
+            result["review_count"] = int(counts.get("REVIEW", 0))
+            result["non_match_count"] = int(counts.get("NON_MATCH", 0))
+            result["decision_counts_source"] = "verified_predictions"
+        else:
+            result["match_count"] = None
+            result["review_count"] = None
+            result["non_match_count"] = None
+            result["decision_counts_source"] = "unavailable"
+
+    if job.get("model_version"):
+        result["model_version_source"] = "recorded"
+    else:
+        meta = _verified_predictions_meta(job)
+        result["model_version"] = (meta or {}).get("model_version")
+        result["model_version_source"] = "verified_predictions" if result["model_version"] else "unavailable"
+
+    return result
 
 
 def read_dataset_registry():
@@ -1006,6 +1102,15 @@ def pair_decision(
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     audit_result = persist_review_decision_to_supabase(audit)
+
+    # Keputusan manusia menggantikan keputusan model pada prediction aktif.
+    # MATCH/NON_MATCH keluar dari queue; REVIEW tetap tertunda.
+    global _predictions_df, _predictions_mtime
+    df.loc[mask, "decision"] = decision
+    PREDICTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(PREDICTIONS_PATH, index=False)
+    _predictions_df = df
+    _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns
 
     return JSONResponse({
         "status": "saved" if audit_result["created"] else "duplicate",
@@ -1738,6 +1843,8 @@ def supabase_ingest(data: dict, request: Request):
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 50000:
         raise HTTPException(status_code=422, detail="limit must be between 1 and 50000")
 
+    # Hanya tabel berisi record sumber yang boleh menjadi input deduplikasi.
+    # master_customer_current adalah hasil dedup, jangan diproses ulang sebagai input.
     allowed_ingest_tables = {
         "customers",
         "processed_customers",
@@ -2062,6 +2169,71 @@ def resolve_supabase_conflict(
         raise HTTPException(status_code=503, detail=f"Failed to resolve conflict: {type(exc).__name__}: {exc}")
 
 
+@app.post("/api/connections/test")
+def test_connection(payload: dict = Body(default={}), request: Request = None):
+    """Test koneksi PostgreSQL lewat backend. Password tidak dikirim balik."""
+    require_api_key(request)
+    payload = payload or {}
+    host = str(payload.get("host") or os.environ.get("POSTGRES_HOST", "localhost")).strip()
+    port = str(payload.get("port") or os.environ.get("POSTGRES_PORT", "5432")).strip()
+    database = str(payload.get("database") or os.environ.get("POSTGRES_DB", "crm")).strip()
+    user = str(payload.get("user") or os.environ.get("POSTGRES_USER", "crm_user")).strip()
+    password = payload.get("password")
+    if password is None or str(password) == "":
+        password = os.environ.get("POSTGRES_PASSWORD")
+    sslmode = str(payload.get("sslmode") or os.environ.get("POSTGRES_SSLMODE", "prefer")).strip()
+
+    if not password:
+        raise HTTPException(status_code=400, detail="Password PostgreSQL belum diisi dan POSTGRES_PASSWORD tidak tersedia.")
+
+    try:
+        port_int = int(port)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Port PostgreSQL tidak valid.")
+
+    try:
+        import psycopg2
+
+        conn = psycopg2.connect(
+            host=host,
+            port=port_int,
+            dbname=database,
+            user=user,
+            password=str(password),
+            sslmode=sslmode,
+            connect_timeout=5,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+                cur.execute("SHOW server_version")
+                server_version = cur.fetchone()[0]
+                cur.execute("SHOW transaction_read_only")
+                read_only_raw = str(cur.fetchone()[0]).lower()
+                read_only = read_only_raw in {"on", "true", "1"}
+        finally:
+            conn.close()
+
+        return JSONResponse({
+            "status": "connected",
+            "host": host,
+            "port": port_int,
+            "database": database,
+            "user": user,
+            "sslmode": sslmode,
+            "read_only": read_only,
+            "server_version": server_version,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "detail": "Koneksi PostgreSQL berhasil diuji lewat backend.",
+        })
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("PostgreSQL connection test failed: %s", exc)
+        raise HTTPException(status_code=400, detail=f"Koneksi PostgreSQL gagal: {type(exc).__name__}: {exc}")
+
+
 @app.get("/api/database/status")
 def database_status(request: Request):
     """Read-only health check. Supabase is the configured source database."""
@@ -2318,6 +2490,7 @@ def create_job(request: Request, data: dict):
 
     import time
     started = time.perf_counter()
+    job_started_at = datetime.now(timezone.utc).isoformat()
     job_id = f"RUN-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
     try:
@@ -2393,13 +2566,22 @@ def create_job(request: Request, data: dict):
         _customers_df = std_df
         _customers_mtime = PROCESSED_DATA_PATH.stat().st_mtime_ns
 
+        decision_counts = pred_df["decision"].value_counts() if "decision" in pred_df.columns else {}
+        completed_at = datetime.now(timezone.utc).isoformat()
         job_record = {
             "id": job_id,
+            "run_name": data.get("run_name") or f"{dataset.get('name', dataset_id)} {completed_at[:10]}",
             "dataset_id": dataset_id,
             "dataset_name": dataset.get("name", dataset_id),
+            "dataset_source": infer_dataset_source(dataset_id),
             "status": "Completed",
             "records_count": len(df_raw),
             "pairs_scored": len(pred_df),
+            "match_count": int(decision_counts.get("MATCH", 0)),
+            "review_count": int(decision_counts.get("REVIEW", 0)),
+            "non_match_count": int(decision_counts.get("NON_MATCH", 0)),
+            "decision_counts_source": "recorded",
+            "model_version": read_model_version(),
             "selected_columns": valid_cols,
             "engine_id": engine["id"],
             "engine_name": engine["name"],
@@ -2408,14 +2590,15 @@ def create_job(request: Request, data: dict):
             "output_type": destination["type"],
             "output_file": job_output["file"],
             "duration": f"{duration}s",
+            "started_at": job_started_at,
+            "completed_at": completed_at,
             "created_at": run_meta["created_at"],
         }
 
         # Update job registry
         reg = read_job_registry()
         reg["jobs"].insert(0, job_record)
-        JOB_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        JOB_REGISTRY_PATH.write_text(__import__("json").dumps(reg, indent=2), encoding="utf-8")
+        write_job_registry(reg)
 
         return JSONResponse({"status": "success", "job": job_record})
 
@@ -2430,47 +2613,135 @@ def create_job(request: Request, data: dict):
             logger.error("Job %s failed with HTTP %s", job_id, exc.status_code)
         failed_job = {
             "id": job_id,
+            "run_name": data.get("run_name") or f"{dataset.get('name', dataset_id)} {datetime.now(timezone.utc).date().isoformat()}",
             "dataset_id": dataset_id,
             "dataset_name": dataset.get("name", dataset_id),
+            "dataset_source": infer_dataset_source(dataset_id),
             "status": "Failed",
             "error": error_message,
             "duration": f"{duration}s",
+            "started_at": job_started_at,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         reg = read_job_registry()
         reg["jobs"].insert(0, failed_job)
-        JOB_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        JOB_REGISTRY_PATH.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+        write_job_registry(reg)
         raise
     except Exception as exc:
         logger.error("Job %s failed with %s", job_id, type(exc).__name__)
         duration = round(time.perf_counter() - started, 2)
         failed_job = {
             "id": job_id,
+            "run_name": data.get("run_name") or f"{dataset.get('name', dataset_id)} {datetime.now(timezone.utc).date().isoformat()}",
             "dataset_id": dataset_id,
             "dataset_name": dataset.get("name", dataset_id),
+            "dataset_source": infer_dataset_source(dataset_id),
             "status": "Failed",
             "error": "Pipeline failed; contact support with the job ID.",
             "duration": f"{duration}s",
+            "started_at": job_started_at,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         reg = read_job_registry()
         reg["jobs"].insert(0, failed_job)
-        JOB_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        JOB_REGISTRY_PATH.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+        write_job_registry(reg)
         raise HTTPException(
             status_code=500,
             detail=f"Deduplication pipeline failed; job_id={job_id}",
         ) from exc
 
 
+def _job_timestamp(job) -> datetime | None:
+    raw = job.get("started_at") or job.get("created_at")
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 @app.get("/api/jobs")
-def list_jobs(request: Request, page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=100)):
+def list_jobs(
+    request: Request,
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=100),
+    status: str | None = Query(None),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    q: str | None = Query(None),
+):
     require_api_key(request)
+    # Query() default hanya objek penanda; saat dipanggil langsung nilainya bukan str.
+    status = status if isinstance(status, str) else None
+    date_from = date_from if isinstance(date_from, str) else None
+    date_to = date_to if isinstance(date_to, str) else None
+    q = q if isinstance(q, str) else None
     registry = read_job_registry()
     jobs = registry["jobs"]
+
+    if status:
+        wanted = {item.strip().lower() for item in status.split(",") if item.strip()}
+        jobs = [
+            job for job in jobs
+            if str(job.get("status", "")).strip().lower() in wanted
+        ]
+
+    def parse_boundary(value, name, *, end_of_day=False):
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{name} must be ISO-8601, e.g. 2026-12-01 or 2026-12-01T00:00:00",
+            ) from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if end_of_day and len(value.strip()) <= 10:
+            parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return parsed
+
+    lower = parse_boundary(date_from, "date_from")
+    upper = parse_boundary(date_to, "date_to", end_of_day=True)
+    if lower or upper:
+        filtered = []
+        for job in jobs:
+            stamp = _job_timestamp(job)
+            if stamp is None:
+                continue
+            if lower and stamp < lower:
+                continue
+            if upper and stamp > upper:
+                continue
+            filtered.append(job)
+        jobs = filtered
+
+    if q:
+        needle = q.strip().lower()
+        jobs = [
+            job for job in jobs
+            if needle in " ".join(
+                str(job.get(field, ""))
+                for field in ("id", "dataset_name", "dataset_id", "run_name")
+            ).lower()
+        ]
+
+    total = len(jobs)
     start = (page - 1) * per_page
-    return JSONResponse({"jobs": jobs[start:start + per_page], "total": len(jobs), "page": page, "per_page": per_page})
+    page_jobs = [enrich_job_for_api(job) for job in jobs[start:start + per_page]]
+    return JSONResponse({
+        "jobs": page_jobs,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+    })
 
 
 @app.get("/api/jobs/{job_id}")
@@ -2480,7 +2751,7 @@ def get_job(job_id: str, request: Request):
     job = next((item for item in registry["jobs"] if item["id"] == job_id), None)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    return JSONResponse(job)
+    return JSONResponse(enrich_job_for_api(job))
 
 
 @app.get("/api/jobs/{job_id}/results")
@@ -2758,90 +3029,131 @@ def _get_version_trend():
 @app.get("/api/evaluation")
 def evaluation_metrics(request: Request):
     require_api_key(request)
-    return JSONResponse({
-        "status": "placeholder",
-        "precision": None,
-        "recall": None,
-        "f1": None,
-        "review_rate": None,
-        "evaluation_samples": 0,
-        "history": [],
-        "version_trend": [],
-        "timestamp": pd.Timestamp.now("UTC").isoformat(),
-        "note": "Evaluasi trend dinonaktifkan sementara."
-    })
-
     gold_path = PROJECT_ROOT / "data" / "labels" / "gold_labels_upgraded.csv"
-    preds_df = None
-    if EVALUATION_PREDICTIONS_PATH.exists():
-        preds_df = pd.read_csv(
-            EVALUATION_PREDICTIONS_PATH,
-            usecols=["record_id_l", "record_id_r", "match_probability", "decision"],
-            low_memory=False,
-        )
+    version_trend = _get_version_trend()
 
-    if not gold_path.exists() or preds_df is None or preds_df.empty:
+    preds_df = get_predictions()
+    prediction_source = "active_predictions"
+    if preds_df is None or preds_df.empty:
+        if EVALUATION_PREDICTIONS_PATH.exists():
+            try:
+                preds_df = pd.read_csv(EVALUATION_PREDICTIONS_PATH, low_memory=False)
+                prediction_source = EVALUATION_PREDICTIONS_PATH.name
+            except Exception:
+                preds_df = None
+
+    if preds_df is None or preds_df.empty:
         return JSONResponse({
             "status": "unavailable",
-            "precision": 0.0,
-            "recall": 0.0,
-            "f1": 0.0,
-            "review_rate": 0.0,
+            "detail": "Prediction belum tersedia.",
+            "precision": None,
+            "recall": None,
+            "f1": None,
+            "review_rate": None,
             "evaluation_samples": 0,
             "history": [],
-            "version_trend": [],
-            "timestamp": pd.Timestamp.now("UTC").isoformat()
+            "version_trend": version_trend,
+            "prediction_source": prediction_source,
+            "timestamp": pd.Timestamp.now("UTC").isoformat(),
         })
-    
+
+    if "decision" not in preds_df.columns and "match_probability" in preds_df.columns:
+        preds_df = add_decision_dynamic(preds_df.copy(), MATCH_THRESHOLD, REVIEW_THRESHOLD)
+
+    if not gold_path.exists():
+        return JSONResponse({
+            "status": "unavailable",
+            "detail": f"Gold labels tidak ditemukan: {gold_path.name}",
+            "precision": None,
+            "recall": None,
+            "f1": None,
+            "review_rate": float((preds_df["decision"] == "REVIEW").mean()) if "decision" in preds_df.columns else None,
+            "evaluation_samples": 0,
+            "history": [],
+            "version_trend": version_trend,
+            "prediction_source": prediction_source,
+            "timestamp": pd.Timestamp.now("UTC").isoformat(),
+        })
+
     try:
         gold_df = pd.read_csv(gold_path)
-        m = pd.merge(
-            gold_df[['record_id_l', 'record_id_r', 'label']],
-            preds_df[['record_id_l', 'record_id_r', 'match_probability', 'decision']],
-            on=['record_id_l', 'record_id_r'],
-            how='inner'
-        )
-        if m.empty:
-            raise ValueError("No overlapping pairs between gold labels and predictions")
-            
-        tp = int(((m['decision'] == 'MATCH') & (m['label'] == 'match')).sum())
-        fp = int(((m['decision'] == 'MATCH') & (m['label'] == 'no_match')).sum())
-        fn = int(((m['decision'] != 'MATCH') & (m['label'] == 'match')).sum())
-        tn = int(((m['decision'] != 'MATCH') & (m['label'] == 'no_match')).sum())
-        
-        prec = float(tp / (tp + fp)) if (tp + fp) else 0.0
-        rec = float(tp / (tp + fn)) if (tp + fn) else 0.0
-        f1 = float(2 * prec * rec / (prec + rec)) if (prec + rec) else 0.0
-        review_rate = float((preds_df['decision'] == 'REVIEW').sum() / len(preds_df)) if len(preds_df) else 0.0
+        required_gold = {"record_id_l", "record_id_r", "label"}
+        required_pred = {"record_id_l", "record_id_r", "decision"}
+        if not required_gold.issubset(gold_df.columns):
+            missing = sorted(required_gold - set(gold_df.columns))
+            raise ValueError(f"Kolom gold labels hilang: {missing}")
+        if not required_pred.issubset(preds_df.columns):
+            missing = sorted(required_pred - set(preds_df.columns))
+            raise ValueError(f"Kolom prediction hilang: {missing}")
 
-        # Evaluation trend across model versions (replacing threshold sweep)
-        version_trend = _get_version_trend()
+        gold_df = gold_df[["record_id_l", "record_id_r", "label"]].copy()
+        gold_df["record_id_l"] = gold_df["record_id_l"].astype(str)
+        gold_df["record_id_r"] = gold_df["record_id_r"].astype(str)
+        gold_df["label"] = gold_df["label"].astype(str).str.lower()
+
+        pred_cols = ["record_id_l", "record_id_r", "decision"]
+        if "match_probability" in preds_df.columns:
+            pred_cols.append("match_probability")
+        pred_eval = preds_df[pred_cols].copy()
+        pred_eval["record_id_l"] = pred_eval["record_id_l"].astype(str)
+        pred_eval["record_id_r"] = pred_eval["record_id_r"].astype(str)
+
+        merged = pd.merge(gold_df, pred_eval, on=["record_id_l", "record_id_r"], how="inner")
+        if merged.empty:
+            return JSONResponse({
+                "status": "unavailable",
+                "detail": "Tidak ada pasangan yang cocok antara gold labels dan prediction aktif.",
+                "precision": None,
+                "recall": None,
+                "f1": None,
+                "review_rate": float((preds_df["decision"] == "REVIEW").mean()) if "decision" in preds_df.columns else None,
+                "evaluation_samples": 0,
+                "history": [],
+                "version_trend": version_trend,
+                "prediction_source": prediction_source,
+                "gold_source": gold_path.name,
+                "timestamp": pd.Timestamp.now("UTC").isoformat(),
+            })
+
+        tp = int(((merged["decision"] == "MATCH") & (merged["label"] == "match")).sum())
+        fp = int(((merged["decision"] == "MATCH") & (merged["label"] == "no_match")).sum())
+        fn = int(((merged["decision"] != "MATCH") & (merged["label"] == "match")).sum())
+        tn = int(((merged["decision"] != "MATCH") & (merged["label"] == "no_match")).sum())
+
+        precision = float(tp / (tp + fp)) if (tp + fp) else 0.0
+        recall = float(tp / (tp + fn)) if (tp + fn) else 0.0
+        f1 = float(2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+        review_rate = float((preds_df["decision"] == "REVIEW").mean()) if "decision" in preds_df.columns else 0.0
 
         return JSONResponse({
             "status": "evaluated",
-            "precision": round(prec, 4),
-            "recall": round(rec, 4),
-            "f1": round(f1, 4),
-            "review_rate": round(review_rate, 4),
+            "precision": round(precision, 6),
+            "recall": round(recall, 6),
+            "f1": round(f1, 6),
+            "review_rate": round(review_rate, 6),
+            "evaluation_samples": int(len(merged)),
             "confusion_matrix": {"tp": tp, "fp": fp, "fn": fn, "tn": tn},
-            "evaluation_samples": len(m),
-            "gold_source": gold_path.name,
-            "prediction_source": EVALUATION_PREDICTIONS_PATH.name,
-            "history": [],  # threshold sweep disabled; use version_trend instead
+            "history": [],
             "version_trend": version_trend,
-            "timestamp": pd.Timestamp.now("UTC").isoformat()
+            "prediction_source": prediction_source,
+            "gold_source": gold_path.name,
+            "timestamp": pd.Timestamp.now("UTC").isoformat(),
         })
-    except Exception as e:
+    except Exception as exc:
+        logger.exception("Evaluation failed")
         return JSONResponse({
             "status": "error",
-            "detail": str(e),
-            "precision": 0.0,
-            "recall": 0.0,
-            "f1": 0.0,
-            "review_rate": 0.0,
+            "detail": str(exc),
+            "precision": None,
+            "recall": None,
+            "f1": None,
+            "review_rate": None,
             "evaluation_samples": 0,
             "history": [],
-            "version_trend": []
+            "version_trend": version_trend,
+            "prediction_source": prediction_source,
+            "gold_source": gold_path.name if gold_path.exists() else None,
+            "timestamp": pd.Timestamp.now("UTC").isoformat(),
         })
 
 
@@ -3012,6 +3324,25 @@ def model_versions(request: Request):
     return JSONResponse(list_versions())
 
 
+RETRAIN_STATUS_PATH = OUTPUT_DIR / "retrain_status.json"
+
+
+def _write_retrain_status(payload: dict) -> None:
+    RETRAIN_STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = RETRAIN_STATUS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, RETRAIN_STATUS_PATH)
+
+
+def _read_retrain_status() -> dict:
+    if not RETRAIN_STATUS_PATH.exists():
+        return {"status": "idle"}
+    try:
+        return json.loads(RETRAIN_STATUS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {"status": "unknown", "detail": "Status retrain tidak bisa dibaca."}
+
+
 @app.post("/api/model/retrain")
 def model_retrain(request: Request, payload: dict = None):
     """Jalankan retraining pipeline (src.run_all) sebagai proses background."""
@@ -3034,6 +3365,7 @@ def model_retrain(request: Request, payload: dict = None):
         if skip_blocking_benchmark:
             args.append("--skip-blocking-benchmark")
 
+        started_at = datetime.now(timezone.utc).isoformat()
         process = subprocess.Popen(
             args,
             cwd=str(PROJECT_ROOT),
@@ -3045,15 +3377,32 @@ def model_retrain(request: Request, payload: dict = None):
         log_path = OUTPUT_DIR / "retrain.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "wb") as log_fh:
-            log_fh.write(b"Retrain dimulai pada " + datetime.now(timezone.utc).isoformat().encode() + b"\n\n")
-        _start_tailer(log_path, process)
+            log_fh.write(b"Retrain dimulai pada " + started_at.encode() + b"\n\n")
+        _write_retrain_status({
+            "status": "running",
+            "started_at": started_at,
+            "finished_at": None,
+            "pid": process.pid,
+            "log_path": str(log_path),
+            "version": None,
+            "error": None,
+        })
+        _start_tailer(log_path, process, started_at=started_at)
 
         return JSONResponse({
             "status": "started",
             "log": str(log_path),
             "pid": process.pid,
+            "started_at": started_at,
         })
     except Exception as exc:
+        _write_retrain_status({
+            "status": "failed",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "version": None,
+            "error": str(exc),
+        })
         raise HTTPException(status_code=500, detail=f"Failed to start retrain: {exc}")
 
 
@@ -3062,11 +3411,22 @@ def retrain_log(request: Request, offset: int = 0):
     """Sisa log retrain sejak offset byte, untuk polling UI."""
     require_api_key(request)
     log_path = OUTPUT_DIR / "retrain.log"
+    status = _read_retrain_status()
     if not log_path.exists():
-        return JSONResponse({"text": "", "size": 0, "running": False})
+        return JSONResponse({"text": "", "size": 0, "running": False, "status": status})
     data = log_path.read_bytes()
     chunk = data[max(0, offset):].decode("utf-8", errors="replace")
-    return JSONResponse({"text": chunk, "size": len(data), "running": bool(pipeline_locked())})
+    running = bool(pipeline_locked()) or status.get("status") == "running"
+    return JSONResponse({"text": chunk, "size": len(data), "running": running, "status": status})
+
+
+@app.get("/api/model/retrain/status")
+def retrain_status(request: Request):
+    """Status retrain terakhir untuk polling UI."""
+    require_api_key(request)
+    status = _read_retrain_status()
+    status["running"] = bool(pipeline_locked()) or status.get("status") == "running"
+    return JSONResponse(status)
 
 
 @app.post("/api/model/rollback")
@@ -3113,22 +3473,66 @@ def model_rollback(payload: dict, request: Request):
     })
 
 
-def _start_tailer(log_path: Path, process):
+def _start_tailer(log_path: Path, process, started_at: str | None = None):
     def tail():
         global _predictions_df, _predictions_mtime
         _predictions_df = None  # Invalidate predictions cache after retrain
         _predictions_mtime = None
-        with open(log_path, "ab") as log_fh:
-            while True:
-                line = process.stdout.readline()
-                if not line:
-                    break
-                log_fh.write(line)
-                log_fh.flush()
+        status = "failed"
+        error = None
+        version = None
         try:
-            process.wait(timeout=600)
-        except Exception:
-            pass
+            with open(log_path, "ab") as log_fh:
+                while True:
+                    line = process.stdout.readline()
+                    if not line:
+                        break
+                    log_fh.write(line)
+                    log_fh.flush()
+            try:
+                return_code = process.wait(timeout=3600)
+            except Exception as exc:
+                process.kill()
+                return_code = 1
+                error = f"Retrain timeout/terhenti: {exc}"
+
+            if return_code == 0:
+                try:
+                    from src.model_lifecycle import list_versions
+
+                    versions = list_versions()
+                    latest_full = next(
+                        (v for v in versions if v.get("scope") == "full" and v.get("complete")),
+                        None,
+                    )
+                    if latest_full:
+                        status = "completed"
+                        version = latest_full.get("version")
+                    else:
+                        status = "failed"
+                        error = "Pipeline selesai, tetapi tidak ada model full yang lengkap."
+                except Exception as exc:
+                    status = "failed"
+                    error = f"Gagal memverifikasi model baru: {exc}"
+            else:
+                status = "failed"
+                if error is None:
+                    error = f"Pipeline gagal (exit code {return_code}). Cek retrain.log."
+        except Exception as exc:
+            status = "failed"
+            error = str(exc)
+        finally:
+            finished_at = datetime.now(timezone.utc).isoformat()
+            _write_retrain_status({
+                "status": status,
+                "started_at": started_at or finished_at,
+                "finished_at": finished_at,
+                "pid": getattr(process, "pid", None),
+                "log_path": str(log_path),
+                "version": version,
+                "error": error,
+            })
+
     threading.Thread(target=tail, daemon=True).start()
 
 

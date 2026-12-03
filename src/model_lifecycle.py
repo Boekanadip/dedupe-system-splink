@@ -176,7 +176,7 @@ def list_versions() -> list[dict]:
     if not MODELS_DIR.exists():
         return []
     out = []
-    for path in sorted(MODELS_DIR.glob("v*")):
+    for path in sorted(MODELS_DIR.glob("v*"), reverse=True):
         if not path.is_dir():
             continue
         meta_file = path / "metadata.json"
