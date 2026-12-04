@@ -1087,6 +1087,23 @@ def _get_redis_client():
         return None
 
 
+def _get_default_run_id() -> str | None:
+    """Baca run_id terbaru dari job registry; return None kalau belum ada."""
+    try:
+        registry_path = JOB_REGISTRY_PATH
+        if not registry_path.exists():
+            return None
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        datasets = registry.get("datasets", [])
+        if not datasets:
+            return None
+        # Ambil run terbaru (urutan ter akhir dalam daftar)
+        latest = datasets[-1]
+        return latest.get("run_id") or latest.get("id")
+    except Exception:
+        return None
+
+
 def invalidate_predictions_cache():
     """Hapus cache Redis + cache proses setelah prediksi berubah."""
     global _predictions_df, _predictions_mtime, _predictions_source, _predictions_db_failed_at
@@ -1132,7 +1149,7 @@ def _read_predictions_parquet():
     return pd.read_parquet(PREDICTIONS_PATH)
 
 
-def _fetch_predictions_page(decision=None, q=None, page=1, per_page=50, exclude_reviewed=False):
+def _fetch_predictions_page(decision=None, q=None, page=1, per_page=50, exclude_reviewed=False, run_id: str = None):
     """
     Query satu halaman langsung ke Postgres agar antrean tidak memuat 700k+ row.
     Return None jika tabel/kolom tidak tersedia.
@@ -1160,6 +1177,9 @@ def _fetch_predictions_page(decision=None, q=None, page=1, per_page=50, exclude_
             )
             """
         )
+    if run_id:
+        where.append("p.run_id = %s")
+        params.append(run_id)
     where_sql = " AND ".join(where)
     offset = (page - 1) * per_page
 
@@ -1182,24 +1202,46 @@ def _fetch_predictions_page(decision=None, q=None, page=1, per_page=50, exclude_
             )
             columns = [column[0] for column in cur.description]
             rows = cur.fetchall()
-    return {"rows": [dict(zip(columns, row)) for row in rows], "total": total}
+    return {"rows": [dict(zip(columns, row)) for row in rows], "total": total, "run_id": run_id}
 
 
-def get_predictions():
+def get_predictions(run_id: str = None):
     """
     Data penuh untuk evaluasi/statistik.
     Default `PREDICTIONS_FULL_SOURCE=parquet` agar evaluasi 722k row cepat.
     Set `PREDICTIONS_FULL_SOURCE=supabase` untuk memaksa baca penuh dari Postgres.
     Antrean/API prediksi tetap memakai query paginasi ke Postgres.
+
+    Parameters
+    ----------
+    run_id : str, optional
+        If provided, only return predictions for this run ID.
+        If None, returns the default run (newest from job registry).
     """
     global _predictions_df, _predictions_mtime, _predictions_source, _predictions_db_failed_at
 
+    # --- Run ID filtering ---
+    effective_run_id = run_id
+    if effective_run_id is None:
+        # Try to get default run from job registry
+        effective_run_id = _get_default_run_id()
+
     # Cache proses (termasuk override manual dari test)
     if _predictions_df is not None and _predictions_source is None:
+        # If run_id changed, clear cache
+        if _predictions_source == "supabase" and _predictions_df is not None:
+            # Check if current dataframe has the old run_id
+            if "run_id" in _predictions_df.columns:
+                if not (_predictions_df["run_id"] == effective_run_id).all():
+                    # Run changed, reset
+                    _predictions_df = None
+                    _predictions_source = None
         return _predictions_df
 
     if PREDICTIONS_FULL_SOURCE != "supabase":
         frame = _read_predictions_parquet()
+        if frame is not None and "run_id" in frame.columns:
+            frame = frame[frame["run_id"] == effective_run_id]
         _predictions_df = frame
         _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns if frame is not None else None
         _predictions_source = "parquet" if frame is not None else None
@@ -1214,11 +1256,17 @@ def get_predictions():
                 _predictions_df = pd.read_parquet(io.BytesIO(cached))
                 _predictions_mtime = None
                 _predictions_source = "redis"
+                # Filter by run_id if needed
+                if "run_id" in _predictions_df.columns:
+                    _predictions_df = _predictions_df[_predictions_df["run_id"] == effective_run_id]
                 return _predictions_df
         except Exception:
             pass
 
     if _predictions_df is not None and _predictions_source == "supabase":
+        # Filter by run_id if needed
+        if "run_id" in _predictions_df.columns:
+            _predictions_df = _predictions_df[_predictions_df["run_id"] == effective_run_id]
         return _predictions_df
 
     now = datetime.now(timezone.utc).timestamp()
@@ -1226,6 +1274,8 @@ def get_predictions():
         try:
             frame = _load_predictions_from_supabase()
             if frame is not None and not frame.empty:
+                if "run_id" in frame.columns:
+                    frame = frame[frame["run_id"] == effective_run_id]
                 _predictions_df = frame
                 _predictions_mtime = None
                 _predictions_source = "supabase"
@@ -3778,6 +3828,7 @@ def list_predictions(
     q: str = Query(None),
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=500),
+    run_id: str = Query(None),
 ):
     require_api_key(request)
     decision = decision.upper() if isinstance(decision, str) else None
@@ -3785,7 +3836,7 @@ def list_predictions(
 
     try:
         result = _fetch_predictions_page(
-            decision=decision, q=q, page=page, per_page=per_page
+            decision=decision, q=q, page=page, per_page=per_page, run_id=run_id
         )
         if result is not None:
             return JSONResponse({
@@ -3794,11 +3845,12 @@ def list_predictions(
                 "page": page,
                 "per_page": per_page,
                 "source": "supabase",
+                "run_id": run_id or result.get("run_id"),
             })
     except Exception as exc:
         logger.warning("Paginated predictions query failed, using in-memory data: %s", exc)
 
-    df = get_predictions()
+    df = get_predictions(run_id=run_id)
     if df is None:
         raise HTTPException(status_code=404, detail="No predictions found")
 
@@ -3825,6 +3877,7 @@ def list_predictions(
         "page": page,
         "per_page": per_page,
         "source": _predictions_source or "unavailable",
+        "run_id": run_id or _predictions_source,
     })
 
 
@@ -3929,6 +3982,7 @@ def pairs(
     status: str = Query(None),
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=100),
+    run_id: str = Query(None),
 ):
     """Get pairs with optional status filter."""
     require_api_key(request)
@@ -3940,6 +3994,7 @@ def pairs(
             page=page,
             per_page=per_page,
             exclude_reviewed=(wanted == "REVIEW"),
+            run_id=run_id,
         )
         if result is not None:
             return JSONResponse({
@@ -3956,11 +4011,12 @@ def pairs(
                 "page": page,
                 "per_page": per_page,
                 "source": "supabase",
+                "run_id": run_id,
             })
     except Exception as exc:
         logger.warning("Paginated pairs query failed, using in-memory data: %s", exc)
 
-    df = get_predictions()
+    df = get_predictions(run_id=run_id)
     if df is None:
         raise HTTPException(status_code=404, detail="No predictions found")
 
@@ -3984,6 +4040,7 @@ def pairs(
         "page": page,
         "per_page": per_page,
         "source": _predictions_source or "unavailable",
+        "run_id": run_id,
     })
 
 

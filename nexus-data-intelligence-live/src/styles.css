@@ -464,13 +464,13 @@ kbd { white-space: nowrap; border: 1px solid var(--border-secondary); border-rad
 .activity-item p { margin: 3px 0 0; color: var(--text-muted); font-size: 13px; }
 .activity-item small { margin-left: auto; white-space: nowrap; color: var(--text-muted); font-size: 13px; }
 .bottom-grid { display: grid; grid-template-columns: minmax(0,1.55fr) minmax(280px,.95fr); gap: 16px; margin-top: 14px; }
-.quick-actions { display: grid; grid-template-columns: repeat(3,1fr); gap: 9px; margin-top: 14px; }
-.quick-actions button { position: relative; display: flex; flex-direction: column; align-items: flex-start; min-height: 105px; padding: 11px; text-align: left; border: 1px solid var(--border-primary); border-radius: 8px; background: var(--background-secondary); }
+.quick-actions { display: grid; grid-template-columns: repeat(3,1fr); gap: 12px; margin-top: 16px; }
+.quick-actions button { position: relative; display: flex; flex-direction: column; align-items: flex-start; min-height: 108px; padding: 12px 11px; text-align: left; border: 1px solid var(--border-primary); border-radius: 8px; background: var(--background-secondary); }
 .quick-actions button:hover { border-color: #d6e1f2; background: var(--background-secondary); }
-.quick-icon { width: 29px; height: 29px; display: grid; place-items: center; margin-bottom: 8px; border-radius: 6px; }
-.quick-actions b { color: #40546e; font-size: 13px; }
-.quick-actions small { margin-top: 4px; color: var(--text-muted); font-size: 13px; line-height: 1.4; }
-.quick-actions button > svg { position: absolute; right: 10px; top: 15px; color: #a4b1c1; }
+.quick-icon { width: 32px; height: 32px; display: grid; place-items: center; margin-bottom: 8px; border-radius: 8px; }
+.quick-actions b { color: var(--text-primary); font-size: 13px; font-weight: 600; }
+.quick-actions small { margin-top: 6px; color: var(--text-muted); font-size: 12px; line-height: 1.4; }
+.quick-actions button > svg { position: absolute; right: 12px; top: 16px; width: 14px; height: 14px; color: var(--text-muted); }
 .engine-head { display: flex; align-items: center; justify-content: space-between; }
 .engine-icon { display: grid; place-items: center; height: 33px; width: 33px; color: #557fce; background: var(--blue-soft); border-radius: 8px; }
 .engine-state { display: inline-flex; align-items: center; gap: 5px; color: #b58a47; font-size: 13px; font-weight: 600; }
