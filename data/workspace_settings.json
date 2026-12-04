@@ -1,0 +1,11 @@
+{
+  "workspace_name": "HyperData Intelligence",
+  "timezone": "Asia/Jakarta",
+  "default_landing_page": "dashboard",
+  "date_format": "DD MMM YYYY",
+  "theme": "light",
+  "preserve_source_data": true,
+  "require_output_confirmation": true,
+  "keep_processing_audit_trail": true,
+  "default_output_destination": "supabase_default"
+}
