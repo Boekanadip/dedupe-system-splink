@@ -631,10 +631,23 @@ def test_nexus_final_review_requires_reason():
     assert error.value.status_code == 422
 
 
-def test_nexus_review_uses_authenticated_user_as_reviewer(monkeypatch):
+def test_nexus_review_uses_authenticated_user_as_reviewer(monkeypatch, tmp_path):
     import pandas as pd
+    import api.db
 
     user_id = "fc0a1279-2a54-48e9-8581-6a8cc79cc91e"
+    monkeypatch.setattr(nexus_api, "PREDICTIONS_PATH", tmp_path / "preds.parquet")
+    monkeypatch.setattr(nexus_api, "GOLD_LABELS_PATH", tmp_path / "gold.csv")
+    monkeypatch.setattr(
+        api.db,
+        "get_supabase_connection",
+        lambda: (_ for _ in ()).throw(RuntimeError("offline test")),
+    )
+    monkeypatch.setattr(
+        nexus_api,
+        "save_gold_label_to_supabase",
+        lambda record: {"record": record, "supabase_synced": False},
+    )
     monkeypatch.setattr(nexus_api, "get_predictions", lambda: pd.DataFrame([{
         "record_id_l": "left-1",
         "record_id_r": "right-1",
@@ -648,6 +661,9 @@ def test_nexus_review_uses_authenticated_user_as_reviewer(monkeypatch):
         return {"created": True, "record": record, "pair_id": "pair-id"}
 
     monkeypatch.setattr(nexus_api, "persist_review_decision_to_supabase", persist_review)
+    monkeypatch.setattr(
+        nexus_api, "_update_prediction_decision_in_supabase", lambda *args, **kwargs: None
+    )
     nexus_api.pair_decision(
         "left-1",
         "right-1",
@@ -706,8 +722,9 @@ def test_nexus_workspace_settings_reject_invalid_or_secret_fields(payload):
     assert error.value.status_code == 422
 
 
-def test_nexus_bulk_review_uses_distinct_idempotency_keys_per_pair(monkeypatch):
+def test_nexus_bulk_review_uses_distinct_idempotency_keys_per_pair(monkeypatch, tmp_path):
     import pandas as pd
+    import api.db
 
     pairs = pd.DataFrame([
         {
@@ -723,6 +740,18 @@ def test_nexus_bulk_review_uses_distinct_idempotency_keys_per_pair(monkeypatch):
             "decision": "REVIEW",
         },
     ])
+    monkeypatch.setattr(nexus_api, "PREDICTIONS_PATH", tmp_path / "preds.parquet")
+    monkeypatch.setattr(nexus_api, "GOLD_LABELS_PATH", tmp_path / "gold.csv")
+    monkeypatch.setattr(
+        api.db,
+        "get_supabase_connection",
+        lambda: (_ for _ in ()).throw(RuntimeError("offline test")),
+    )
+    monkeypatch.setattr(
+        nexus_api,
+        "save_gold_label_to_supabase",
+        lambda record: {"record": record, "supabase_synced": False},
+    )
     monkeypatch.setattr(nexus_api, "get_predictions", lambda: pairs)
     persisted = {}
 
@@ -734,6 +763,9 @@ def test_nexus_bulk_review_uses_distinct_idempotency_keys_per_pair(monkeypatch):
         return {"created": True, "record": audit, "pair_id": "pair-id"}
 
     monkeypatch.setattr(nexus_api, "persist_review_decision_to_supabase", persist_review)
+    monkeypatch.setattr(
+        nexus_api, "_update_prediction_decision_in_supabase", lambda *args, **kwargs: None
+    )
     payload = {
         "pair_ids": ["left-1__right-1", "left-2__right-2"],
         "decision": "MATCH",
@@ -831,6 +863,14 @@ def test_nexus_review_history_contract(monkeypatch):
     assert "total" in body
     assert body["page"] == 1
     assert body["per_page"] == 50
+
+
+def test_enrich_job_reports_completed_scoring_stages_without_claiming_clustering():
+    job = nexus_api.enrich_job_for_api({"id": "RUN-1", "status": "Completed"})
+
+    assert [stage["status"] for stage in job["pipeline_stages"]] == [
+        "completed", "completed", "completed", "completed", "completed", "completed", "not_run"
+    ]
 
 
 def test_nexus_jobs_list_contract():
@@ -1217,14 +1257,24 @@ def test_nexus_csv_upload_detects_semicolon_delimiter(monkeypatch, tmp_path):
     assert "last_name" in stored.columns
 
 
-def test_nexus_evaluation_uses_full_prediction_artifact():
+def test_nexus_evaluation_uses_holdout_gold_labels(monkeypatch):
+    monkeypatch.setattr(nexus_api, "_evaluation_entity_monitoring", lambda: {})
+    monkeypatch.setattr(nexus_api, "get_predictions", lambda: pd.DataFrame([
+        {"record_id_l": "a", "record_id_r": "b", "match_probability": 0.95, "decision": "MATCH"},
+        {"record_id_l": "c", "record_id_r": "d", "match_probability": 0.90, "decision": "MATCH"},
+    ]))
+    monkeypatch.setattr(nexus_api, "_load_holdout_gold_labels", lambda: pd.DataFrame([
+        {"record_id_l": "a", "record_id_r": "b", "label": "MATCH"},
+        {"record_id_l": "c", "record_id_r": "d", "label": "NO_MATCH"},
+    ]))
+
     response = nexus_api.evaluation_metrics(authorized_request())
     body = json.loads(response.body)
 
     assert body["status"] == "evaluated"
-    assert body["evaluation_samples"] > 0
-    assert body["confusion_matrix"]["tp"] >= 0
-    assert body["history"]
+    assert body["evaluation_samples"] == 2
+    assert body["confusion_matrix"] == {"tp": 1, "fp": 1, "fn": 0, "tn": 0}
+    assert body["holdout_split"] == "public.gold_labels.split=eval"
 
 
 def test_nexus_conflicts_filter_status_and_type(monkeypatch):

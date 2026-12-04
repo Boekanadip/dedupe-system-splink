@@ -5,7 +5,7 @@ import {
   CircleAlert, Clock3, CloudUpload, Code2, Database, Download, FileSpreadsheet,
   FileText, Filter, Gauge, HardDrive, History, Layers3, LayoutDashboard,
   ListChecks, Menu, MoreHorizontal, Plus, Play, Search, Server, Settings,
-  ShieldCheck, SlidersHorizontal, Sparkles, Table2, Workflow, X, Zap,
+  ShieldCheck, SlidersHorizontal, CircleHelp, Table2, Workflow, X,
   AlertTriangle, CircleDot, Eye, ExternalLink, RefreshCw, Save, SearchX,
   CheckCheck, Terminal, PanelLeftClose, PanelLeftOpen, Sun, Moon, Copy,
 } from 'lucide-react'
@@ -684,8 +684,12 @@ function App() {
         non_match_count: job.non_match_count,
         decision_counts_source: job.decision_counts_source || 'unavailable',
         model_version: job.model_version || '—',
+        pipeline_stages: job.pipeline_stages,
       }))
       setRuns(current => append ? [...current, ...items] : items)
+      if (!append && activePage === 'processing' && !jobRunning && items[0]) {
+        setLastJob(items[0])
+      }
       setRunRegistryTotal(Number(payload.total) || items.length)
       setRunRegistryPage(page)
     } catch (error) {
@@ -1392,7 +1396,7 @@ function App() {
       : '—'
     return <>
       <PageHeader title={meta[0]} subtitle={meta[1]} actions={<><div className="date-control"><CalendarDays size={15}/>{formatDate(workspaceSettings.date_format, workspaceSettings.timezone)} <ChevronDown size={13}/></div><Button icon={Download} onClick={exportDashboardStats}>Export report</Button></>} />
-      <div className="welcome-strip"><div className="welcome-symbol"><Sparkles size={20}/></div><div><b>{liveState === 'live' ? 'Live data from FastAPI' : liveState === 'offline' ? 'Backend unavailable' : 'Connecting to FastAPI…'}</b><p>{liveState === 'live' ? 'Overview KPIs come from /api/stats and /api/model/info.' : liveState === 'offline' ? `Backend connection failed: ${liveError}. Live dashboard data is unavailable.` : 'Waiting for the backend response.'}</p></div><span className="demo-badge">{liveState === 'live' ? 'LIVE' : liveState === 'offline' ? 'OFFLINE' : 'CONNECTING'}</span></div>
+      <div className="welcome-strip"><div className="welcome-symbol"><Server size={20}/></div><div><b>{liveState === 'live' ? 'Live data from FastAPI' : liveState === 'offline' ? 'Backend unavailable' : 'Connecting to FastAPI…'}</b><p>{liveState === 'live' ? 'Overview KPIs come from /api/stats and /api/model/info.' : liveState === 'offline' ? `Backend connection failed: ${liveError}. Live dashboard data is unavailable.` : 'Waiting for the backend response.'}</p></div><span className="demo-badge">{liveState === 'live' ? 'LIVE' : liveState === 'offline' ? 'OFFLINE' : 'CONNECTING'}</span></div>
       <div className="metrics-grid">
         <MetricCard label="Pairs scored" value={liveStats ? liveStats.total_pairs.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : 'OFFLINE'} caption="from /api/stats" icon={Layers3} tone="blue" />
         <MetricCard label="Matches" value={liveStats ? liveStats.matches.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : '—'} caption="match_threshold" icon={Workflow} tone="violet" />
@@ -1841,6 +1845,14 @@ function App() {
   const renderProcessing = () => {
     const steps = ['Schema validation', 'Record ID generation', 'Standardization', 'Blocking', 'Probabilistic scoring', 'Decision & review outputs', 'Clustering & master record']
     const descriptions = ['Check required fields and data types', 'Create an internal identifier for each row', 'Normalize configured attributes', 'Generate candidate record pairs', 'Calculate linkage probabilities with the selected engine', 'Assign MATCH / REVIEW / NON_MATCH decisions', 'Build entity groups and master records']
+    const lastStatus = String(lastJob?.status || '').toLowerCase()
+    const fallbackStage = jobRunning ? 'running' : lastStatus === 'completed' ? 'completed' : lastStatus === 'failed' ? 'failed' : 'pending'
+    const stageStatus = lastJob?.pipeline_stages || steps.map((name, index) => ({
+      name,
+      status: index === 6 && fallbackStage !== 'failed' ? 'not_run' : fallbackStage,
+    }))
+    const stageLabel = { completed: 'Completed', running: 'Running', failed: 'Failed', pending: 'Pending', not_run: 'Not run' }
+    const stageClass = { completed: 'done', running: 'running', failed: 'failed', pending: 'pending', not_run: 'pending' }
     return (
       <>
         <PageHeader
@@ -2020,7 +2032,7 @@ function App() {
                 ))}
               </div>
               <div className="info-banner compact">
-                <Sparkles size={16} />
+                <CheckCircle2 size={16} />
                 <div>
                   <b>Engine Ready</b>
                   <p>
@@ -2043,7 +2055,7 @@ function App() {
               </div>
               <div className="pipeline-list">
                 {steps.map((step, index) => (
-                  <div className="pipeline-row" key={step}>
+                  <div className={`pipeline-row ${stageClass[stageStatus[index]?.status] || 'pending'}`} key={step}>
                     <span className="pipeline-number">
                       {String(index + 1).padStart(2, "0")}
                     </span>
@@ -2051,7 +2063,7 @@ function App() {
                       <b>{step}</b>
                       <small>{descriptions[index]}</small>
                     </div>
-                    <span className="pipeline-state">Unavailable</span>
+                    <span className="pipeline-state">{stageLabel[stageStatus[index]?.status] || 'Pending'}</span>
                   </div>
                 ))}
               </div>
@@ -2092,7 +2104,7 @@ function App() {
               </div>
               <div className="summary-divider" />
               <div className="run-warning">
-                <Sparkles size={16} />
+                <Play size={16} />
                 <span>
                   Ready to process. Results will be saved to predictions parquet
                   and review queue.
@@ -2804,6 +2816,9 @@ function App() {
         <Card className="chart-card">
           <div className="card-header"><div><h3>Evaluation trend</h3><p>{evaluated ? `${evaluation.prediction_source} dibanding ${evaluation.gold_source}` : evaluation?.detail || 'Menunggu hasil evaluasi'}</p></div><StatusPill value={evaluated ? 'Evaluated' : evaluation?.status || 'Unavailable'}/></div>
           {evaluationLoading && <div className="empty-state small-empty"><span>Memuat evaluasi dari /api/evaluation...</span></div>}
+          {!evaluationLoading && !evaluationDetail && evaluation?.monitoring && (
+            <div className="info-banner compact"><div><b>Monitoring entity</b><p>{evaluation.monitoring.entity_count.toLocaleString()} entity, {evaluation.monitoring.entity_map_rows.toLocaleString()} record map, {evaluation.monitoring.master_customer_rows.toLocaleString()} master record. Bukan sumber akurasi.</p></div></div>
+          )}
           {!evaluationLoading && evaluationDetail && (
             <div className="empty-state small-empty"><SearchX size={20}/><b>Evaluasi gagal</b><span>{evaluationDetail}</span><Button onClick={loadEvaluation}>Coba lagi</Button></div>
           )}
@@ -3513,7 +3528,7 @@ function App() {
         <div className="sidebar-bottom">
           <div className="help-card">
             <span>
-              <Sparkles size={15} />
+              <CircleHelp size={15} />
             </span>
             <div>
               <b>Build something smart</b>

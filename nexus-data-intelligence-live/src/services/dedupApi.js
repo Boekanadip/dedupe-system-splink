@@ -1,87 +1,121 @@
-/**
- * Bridge from the Nexus platform UI to the Splink FastAPI service.
- *
- * Empty VITE_API_BASE_URL means "use the Vite proxy": requests go to /api/*
- * on the dev server and Vite forwards them to http://localhost:8000.
- */
-import { getAccessToken } from './authSession'
+import { getAccessToken } from "./authSession";
 
-const BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+const BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 
 function target(path) {
-  return `${BASE}${path}`
+  return `${BASE}${path}`;
 }
 
 async function apiRequest(path, options = {}) {
-  const accessToken = getAccessToken()
+  const accessToken = getAccessToken();
   const headers = {
-    ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+    ...(options.body instanceof FormData
+      ? {}
+      : { "Content-Type": "application/json" }),
     ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
     ...options.headers,
-  }
+  };
 
   const response = await fetch(target(path), {
     ...options,
     headers,
-  })
+  });
 
   if (!response.ok) {
-    const payload = await response.json().catch(() => null)
-    throw new Error(payload?.detail || payload?.message || `HTTP ${response.status}`)
+    const payload = await response.json().catch(() => null);
+    throw new Error(
+      payload?.detail || payload?.message || `HTTP ${response.status}`,
+    );
   }
-  return response.status === 204 ? null : response.json()
+  return response.status === 204 ? null : response.json();
 }
 
 export const dedupApi = {
-  getHealth: () => apiRequest('/health'),
+  getHealth: () => apiRequest("/health"),
 
-  getStats: () => apiRequest('/api/stats'),
+  getStats: () => apiRequest("/api/stats"),
 
-  getModelInfo: () => apiRequest('/api/model/info'),
+  getModelInfo: () => apiRequest("/api/model/info"),
+
+  getPredictions: ({ decision, q, page = 1, perPage = 50 } = {}) => {
+    const query = new URLSearchParams({ page: String(page), per_page: String(perPage) });
+    if (decision) query.set("decision", decision);
+    if (q) query.set("q", q);
+    return apiRequest(`/api/predictions?${query}`);
+  },
+
+  getPredictionSource: () => apiRequest("/api/predictions/source"),
+
+  refreshPredictions: () =>
+    apiRequest("/api/predictions/refresh", { method: "POST" }),
+
+  getGoldLabels: () => apiRequest("/api/gold-labels"),
+
+  saveGoldLabel: (payload) =>
+    apiRequest("/api/gold-labels", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   getPairs: (page = 1, perPage = 50, status) => {
-    const query = new URLSearchParams({ page: String(page), per_page: String(perPage) })
-    if (status) query.set('status', status)
-    return apiRequest(`/api/pairs?${query}`)
+    const query = new URLSearchParams({
+      page: String(page),
+      per_page: String(perPage),
+    });
+    if (status) query.set("status", status);
+    return apiRequest(`/api/pairs?${query}`);
   },
 
   search: (q) => apiRequest(`/api/search?q=${encodeURIComponent(q)}`),
 
   getPairDetail: (id1, id2) =>
-    apiRequest(`/api/pair/${encodeURIComponent(id1)}/${encodeURIComponent(id2)}`),
+    apiRequest(
+      `/api/pair/${encodeURIComponent(id1)}/${encodeURIComponent(id2)}`,
+    ),
 
   // selected_columns is a repeated query param in api/app.py, not a JSON body.
-  runDedup: (columns, scope = 'sample', datasetId = null) => {
-    const query = new URLSearchParams({ scope })
-    if (datasetId) query.set('dataset_id', datasetId)
-    for (const column of columns || []) query.append('selected_columns', column)
-    return apiRequest(`/api/run-dedup?${query}`, { method: 'POST' })
+  runDedup: (columns, scope = "sample", datasetId = null) => {
+    const query = new URLSearchParams({ scope });
+    if (datasetId) query.set("dataset_id", datasetId);
+    for (const column of columns || [])
+      query.append("selected_columns", column);
+    return apiRequest(`/api/run-dedup?${query}`, { method: "POST" });
   },
 
-  reload: (scope = 'full') => apiRequest(`/api/reload?scope=${encodeURIComponent(scope)}`, { method: 'POST' }),
+  reload: (scope = "full") =>
+    apiRequest(`/api/reload?scope=${encodeURIComponent(scope)}`, {
+      method: "POST",
+    }),
 
-  getDatasets: () => apiRequest('/api/datasets'),
+  getDatasets: () => apiRequest("/api/datasets"),
 
   inspectUpload: async (file) => {
-    const form = new FormData()
-    form.append('file', file)
-    return apiRequest('/api/datasets/inspect', { method: 'POST', body: form })
+    const form = new FormData();
+    form.append("file", file);
+    return apiRequest("/api/datasets/inspect", { method: "POST", body: form });
   },
 
   uploadDataset: async (file, mapping = {}) => {
-    const form = new FormData()
-    form.append('file', file)
+    const form = new FormData();
+    form.append("file", file);
     if (mapping && Object.keys(mapping).length) {
-      form.append('column_mapping', JSON.stringify(mapping))
+      form.append("column_mapping", JSON.stringify(mapping));
     }
-    return apiRequest('/api/datasets/upload', { method: 'POST', body: form })
+    return apiRequest("/api/datasets/upload", { method: "POST", body: form });
   },
 
-  submitReviewDecision: (id1, id2, decision, scope = 'full', reviewer = 'dashboard', reason = '') =>
+  submitReviewDecision: (
+    id1,
+    id2,
+    decision,
+    scope = "full",
+    reviewer = "dashboard",
+    reason = "",
+  ) =>
     apiRequest(
       `/api/pair/${encodeURIComponent(id1)}/${encodeURIComponent(id2)}/decision?scope=${encodeURIComponent(scope)}`,
       {
-        method: 'POST',
+        method: "POST",
         body: JSON.stringify({
           decision,
           reviewer,
@@ -91,9 +125,9 @@ export const dedupApi = {
       },
     ),
 
-  submitBulkReview: (pairIds, decision, reviewer = 'dashboard', reason = '') =>
-    apiRequest('/api/reviews/bulk', {
-      method: 'POST',
+  submitBulkReview: (pairIds, decision, reviewer = "dashboard", reason = "") =>
+    apiRequest("/api/reviews/bulk", {
+      method: "POST",
       body: JSON.stringify({
         pair_ids: pairIds,
         decision,
@@ -106,40 +140,43 @@ export const dedupApi = {
   getReviewHistory: (page = 1, perPage = 50) =>
     apiRequest(`/api/reviews/history?page=${page}&per_page=${perPage}`),
 
-  getReviewSummary: () => apiRequest('/api/reviews/summary'),
+  getReviewSummary: () => apiRequest("/api/reviews/summary"),
 
-  getWorkspaceSettings: () => apiRequest('/api/settings/workspace'),
+  getWorkspaceSettings: () => apiRequest("/api/settings/workspace"),
 
-  saveWorkspaceSettings: settings => apiRequest('/api/settings/workspace', {
-    method: 'PUT',
-    body: JSON.stringify(settings),
-  }),
+  saveWorkspaceSettings: (settings) =>
+    apiRequest("/api/settings/workspace", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
 
-  createJob: payload => apiRequest('/api/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+  createJob: (payload) =>
+    apiRequest("/api/jobs", { method: "POST", body: JSON.stringify(payload) }),
 
-  getJobs: (page = 1, perPage = 50) => apiRequest(`/api/jobs?page=${page}&per_page=${perPage}`),
+  getJobs: (page = 1, perPage = 50) =>
+    apiRequest(`/api/jobs?page=${page}&per_page=${perPage}`),
 
-  getJob: jobId => apiRequest(`/api/jobs/${encodeURIComponent(jobId)}`),
+  getJob: (jobId) => apiRequest(`/api/jobs/${encodeURIComponent(jobId)}`),
 
-  downloadUrl: () => target('/api/download'),
+  downloadUrl: () => target("/api/download"),
 
   uploadBatch: async (file) => {
-    const form = new FormData()
-    form.append('file', file)
-    return apiRequest('/api/batch-predict', { method: 'POST', body: form })
+    const form = new FormData();
+    form.append("file", file);
+    return apiRequest("/api/batch-predict", { method: "POST", body: form });
   },
 
   // --- Database endpoints (/api/database/*) ---
-  getDatabaseStatus: () => apiRequest('/api/database/status'),
+  getDatabaseStatus: () => apiRequest("/api/database/status"),
 
-  getDatabaseTables: () => apiRequest('/api/database/tables'),
+  getDatabaseTables: () => apiRequest("/api/database/tables"),
 
   getDatabaseTableColumns: (table) =>
     apiRequest(`/api/database/tables/${encodeURIComponent(table)}/columns`),
 
   ingestDatabaseTable: (table, limit = 5000) =>
-    apiRequest('/api/database/ingest', {
-      method: 'POST',
+    apiRequest("/api/database/ingest", {
+      method: "POST",
       body: JSON.stringify({ table, limit }),
     }),
 
@@ -148,40 +185,45 @@ export const dedupApi = {
   getActivityFeed: (limit = 15) =>
     apiRequest(`/api/activity?limit=${encodeURIComponent(limit)}`),
 
-  getEvaluation: () => apiRequest('/api/evaluation'),
+  getEvaluation: () => apiRequest("/api/evaluation"),
 
-  getActivityTrend: async (days = 30, interval = 'day') => {
-    const payload = await apiRequest(`/api/activity/trend?days=${encodeURIComponent(days)}&interval=${encodeURIComponent(interval)}`)
+  getActivityTrend: async (days = 30, interval = "day") => {
+    const payload = await apiRequest(
+      `/api/activity/trend?days=${encodeURIComponent(days)}&interval=${encodeURIComponent(interval)}`,
+    );
     return {
       ...payload,
-      trend: (payload?.trend || []).map(point => ({ ...point, bucket: point.bucket || point.date })),
-    }
+      trend: (payload?.trend || []).map((point) => ({
+        ...point,
+        bucket: point.bucket || point.date,
+      })),
+    };
   },
 
-  getOutputDestinations: () => apiRequest('/api/output/destinations'),
+  getOutputDestinations: () => apiRequest("/api/output/destinations"),
 
-  getModelVersions: () => apiRequest('/api/model/versions'),
+  getModelVersions: () => apiRequest("/api/model/versions"),
 
   getRetrainLog: (offset = 0) =>
     apiRequest(`/api/model/retrain/log?offset=${offset}`),
 
-  getRetrainStatus: () => apiRequest('/api/model/retrain/status'),
+  getRetrainStatus: () => apiRequest("/api/model/retrain/status"),
 
   startRetrain: (payload = {}) =>
-    apiRequest('/api/model/retrain', {
-      method: 'POST',
+    apiRequest("/api/model/retrain", {
+      method: "POST",
       body: JSON.stringify(payload),
     }),
 
   rollbackModel: (version) =>
-    apiRequest('/api/model/rollback', {
-      method: 'POST',
+    apiRequest("/api/model/rollback", {
+      method: "POST",
       body: JSON.stringify({ version }),
     }),
 
   testConnection: (payload = {}) =>
-    apiRequest('/api/connections/test', {
-      method: 'POST',
+    apiRequest("/api/connections/test", {
+      method: "POST",
       body: JSON.stringify(payload),
     }),
 
@@ -189,70 +231,89 @@ export const dedupApi = {
     apiRequest(`/api/supabase/entities?limit=${encodeURIComponent(limit)}`),
 
   getSupabaseEntityMembers: (entityId) =>
-    apiRequest(`/api/supabase/entities/${encodeURIComponent(entityId)}/members`),
+    apiRequest(
+      `/api/supabase/entities/${encodeURIComponent(entityId)}/members`,
+    ),
 
   getSupabaseConflicts: ({ status, conflict_type } = {}) => {
-    const query = new URLSearchParams()
-    if (status) query.set('status', status)
-    if (conflict_type) query.set('conflict_type', conflict_type)
-    const suffix = query.toString()
-    return apiRequest(`/api/supabase/conflicts${suffix ? `?${suffix}` : ''}`)
+    const query = new URLSearchParams();
+    if (status) query.set("status", status);
+    if (conflict_type) query.set("conflict_type", conflict_type);
+    const suffix = query.toString();
+    return apiRequest(`/api/supabase/conflicts${suffix ? `?${suffix}` : ""}`);
   },
 
-  resolveSupabaseConflict: (conflictId, status = 'RESOLVED') =>
-    apiRequest(`/api/supabase/conflicts/${encodeURIComponent(conflictId)}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ status }),
-    }),
-  
+  resolveSupabaseConflict: (conflictId, status = "RESOLVED") =>
+    apiRequest(
+      `/api/supabase/conflicts/${encodeURIComponent(conflictId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ status }),
+      },
+    ),
+
   // --database backend ke supaase
-  getSupabaseStatus: () => apiRequest('/api/supabase/status'),
+  getSupabaseStatus: () => apiRequest("/api/supabase/status"),
 
-  getSupabaseTables: () => apiRequest('/api/supabase/tables'),
+  getSupabaseTables: () => apiRequest("/api/supabase/tables"),
 
-  getSupabaseDatasets: () => apiRequest('/api/supabase/datasets'),
+  getSupabaseDatasets: () => apiRequest("/api/supabase/datasets"),
 
   getSupabaseTableColumns: (table) =>
     apiRequest(`/api/supabase/tables/${encodeURIComponent(table)}/columns`),
 
   getSupabaseTablePreview: (table, limit = 25) =>
-    apiRequest(`/api/supabase/tables/${encodeURIComponent(table)}/preview?limit=${encodeURIComponent(limit)}`),
+    apiRequest(
+      `/api/supabase/tables/${encodeURIComponent(table)}/preview?limit=${encodeURIComponent(limit)}`,
+    ),
 
   ingestSupabaseTable: (table, limit = 5000) =>
-    apiRequest('/api/supabase/ingest', {
-      method: 'POST',
+    apiRequest("/api/supabase/ingest", {
+      method: "POST",
       body: JSON.stringify({ table, limit }),
     }),
-}
+};
 
 /** Backend pair row -> shape used by the existing review table. */
 export function toReviewRow(pair, detail = null) {
-  const leftId = pair.record_id_l
-  const rightId = pair.record_id_r
-  const recordA = detail?.record_a
-  const recordB = detail?.record_b
-  const probability = Number(detail?.match_probability ?? pair.match_probability)
+  const leftId = pair.record_id_l;
+  const rightId = pair.record_id_r;
+  const recordA = detail?.record_a;
+  const recordB = detail?.record_b;
+  const probability = Number(
+    detail?.match_probability ?? pair.match_probability,
+  );
 
   return {
     id: `${leftId}__${rightId}`,
     left: leftId,
     right: rightId,
-    leftName: [recordA?.first_name, recordA?.last_name].filter(Boolean).join(' ') || leftId,
-    rightName: [recordB?.first_name, recordB?.last_name].filter(Boolean).join(' ') || rightId,
-    dob: recordA?.dob || '-',
-    rightDob: recordB?.dob || '-',
-    address: [recordA?.address, recordA?.city, recordA?.state, recordA?.country].filter(Boolean).join(', ') || '-',
-    rightAddress: [recordB?.address, recordB?.city, recordB?.state, recordB?.country].filter(Boolean).join(', ') || '-',
-    email: recordA?.email || '-',
-    rightEmail: recordB?.email || '-',
-    city: recordA?.city || '-',
-    rightCity: recordB?.city || '-',
-    phone: recordA?.phone_number || '-',
-    rightPhone: recordB?.phone_number || '-',
+    leftName:
+      [recordA?.first_name, recordA?.last_name].filter(Boolean).join(" ") ||
+      leftId,
+    rightName:
+      [recordB?.first_name, recordB?.last_name].filter(Boolean).join(" ") ||
+      rightId,
+    dob: recordA?.dob || "-",
+    rightDob: recordB?.dob || "-",
+    address:
+      [recordA?.address, recordA?.city, recordA?.state, recordA?.country]
+        .filter(Boolean)
+        .join(", ") || "-",
+    rightAddress:
+      [recordB?.address, recordB?.city, recordB?.state, recordB?.country]
+        .filter(Boolean)
+        .join(", ") || "-",
+    email: recordA?.email || "-",
+    rightEmail: recordB?.email || "-",
+    city: recordA?.city || "-",
+    rightCity: recordB?.city || "-",
+    phone: recordA?.phone_number || "-",
+    rightPhone: recordB?.phone_number || "-",
     score: Number.isFinite(probability) ? probability : 0,
     decision: detail?.decision ?? pair.decision,
     reason: `Match probability: ${
-      Number.isFinite(probability) ? probability.toFixed(4) : 'N/A'
+      Number.isFinite(probability) ? probability.toFixed(4) : "N/A"
     } · Live Splink evidence`,
-  }
+  };
 }

@@ -31,6 +31,14 @@ FALSY = {
 LABEL_VALUES = TRUTHY | FALSY
 
 
+def pair_split(pair_key: str) -> str:
+    """Split deterministik 80/20; eval dipakai sebagai holdout, bukan untuk tuning."""
+    import hashlib
+
+    bucket = int(hashlib.sha256(f"gold-label-v1:{pair_key}".encode()).hexdigest()[:8], 16) % 10
+    return "eval" if bucket < 2 else "train"
+
+
 QUEUE_SAMPLE_PER_STRATUM = 200
 
 QUEUE_SAMPLE_LOW_VALUE = 50
@@ -492,13 +500,22 @@ def promote_gold() -> int:
     print(f"Newly reviewed: {len(reviewed):,} ({len(reviewed) - negatives:,} match / {negatives:,} no_match)")
 
     keep_cols = [
-        "record_id_l", "record_id_r", "label", "stratum",
+        "record_id_l", "record_id_r", "label", "stratum", "split",
         "agree_email", "agree_phone", "agree_dob", "agree_name", "agree_city",
         "match_probability",
     ]
     for col in keep_cols:
         if col not in reviewed.columns:
             reviewed[col] = None
+    # Split hanya diisi sekali; pasangan yang sudah punya split tidak diubah,
+    # supaya label holdout tidak berpindah ke train saat promote ulang.
+    missing_split = reviewed["split"].isna() | (
+        reviewed["split"].astype(str).str.strip() == ""
+    )
+    if missing_split.any():
+        reviewed.loc[missing_split, "split"] = reviewed.loc[missing_split].apply(
+            lambda row: pair_split(f"{row['record_id_l']}|{row['record_id_r']}"), axis=1
+        )
     new = reviewed[keep_cols]
     n_before = 0
     if GOLD_PATH.exists() and GOLD_PATH.stat().st_size > 0:
@@ -514,6 +531,12 @@ def promote_gold() -> int:
         merged = merged.drop_duplicates(subset=["record_id_l", "record_id_r"], keep="last")
     else:
         merged = new
+
+    empty_split = merged["split"].isna() | (merged["split"].astype(str).str.strip() == "")
+    if empty_split.any():
+        merged.loc[empty_split, "split"] = merged.loc[empty_split].apply(
+            lambda row: pair_split(f"{row['record_id_l']}|{row['record_id_r']}"), axis=1
+        )
 
     LABELS_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_csv(merged, GOLD_PATH)

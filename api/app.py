@@ -173,6 +173,11 @@ app.add_middleware(
 
 PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.parquet"
 EVALUATION_PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.csv"
+GOLD_LABELS_PATH = PROJECT_ROOT / "data" / "labels" / "nexus_gold_labels.csv"
+REDIS_URL = os.environ.get("REDIS_URL", "").strip()
+PREDICTIONS_FULL_SOURCE = os.environ.get("PREDICTIONS_FULL_SOURCE", "parquet").strip().lower()
+PREDICTIONS_CACHE_KEY = "nexus:predictions:latest"
+PREDICTIONS_CACHE_TTL = int(os.environ.get("PREDICTIONS_CACHE_TTL", "300"))
 MODEL_PATH = PROJECT_ROOT / "models" / "latest.json"
 DATASET_UPLOAD_DIR = PROJECT_ROOT / "data" / "uploads"
 DATASET_REGISTRY_PATH = PROJECT_ROOT / "data" / "dataset_registry.json"
@@ -230,6 +235,9 @@ _predictions_df = None
 _customers_df = None
 _predictions_mtime = None
 _customers_mtime = None
+_predictions_source = None
+_predictions_db_failed_at = 0.0
+_redis_client = None
 
 
 def read_model_version():
@@ -452,6 +460,168 @@ def query_review_audit(sql, parameters=()):
     return records
 
 
+GOLD_LABEL_COLUMNS = (
+    "record_id_l",
+    "record_id_r",
+    "label",
+    "reviewer",
+    "reviewer_note",
+    "used_for_training",
+    "updated_at",
+)
+
+
+def _gold_pair_key(record_id_l, record_id_r):
+    return tuple(sorted([str(record_id_l).strip(), str(record_id_r).strip()]))
+
+
+def _write_gold_label_local(record):
+    """Simpan mirror lokal agar evaluasi tetap jalan saat Supabase tidak tersedia."""
+    import csv
+    GOLD_LABELS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    if GOLD_LABELS_PATH.exists():
+        with GOLD_LABELS_PATH.open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+    key = _gold_pair_key(record["record_id_l"], record["record_id_r"])
+    updated = False
+    for row in rows:
+        if _gold_pair_key(row.get("record_id_l", ""), row.get("record_id_r", "")) == key:
+            row.update({k: str(record.get(k, "")) for k in GOLD_LABEL_COLUMNS})
+            updated = True
+            break
+    if not updated:
+        rows.append({k: str(record.get(k, "")) for k in GOLD_LABEL_COLUMNS})
+    with GOLD_LABELS_PATH.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(GOLD_LABEL_COLUMNS))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def save_gold_label_to_supabase(record):
+    """
+    Upsert gold label (MATCH/NON_MATCH) ke Supabase + mirror lokal.
+    Tidak melempar error bila Supabase gagal; label tetap tersimpan lokal.
+    """
+    record = dict(record)
+    record["record_id_l"] = str(record["record_id_l"]).strip()
+    record["record_id_r"] = str(record["record_id_r"]).strip()
+    record["label"] = str(record["label"]).upper()
+    record["used_for_training"] = bool(record.get("used_for_training", False))
+    record.setdefault("reviewer_note", "")
+    record["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    synced = False
+    try:
+        from api.db import get_supabase_connection
+
+        with get_supabase_connection() as conn:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO public.nexus_gold_labels
+                            (record_id_l, record_id_r, label, reviewer,
+                             reviewer_note, used_for_training)
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (record_id_l, record_id_r) DO UPDATE
+                        SET label = EXCLUDED.label,
+                            reviewer = EXCLUDED.reviewer,
+                            reviewer_note = EXCLUDED.reviewer_note,
+                            used_for_training = EXCLUDED.used_for_training,
+                            updated_at = NOW()
+                        RETURNING record_id_l, record_id_r, label, reviewer,
+                                  reviewer_note, used_for_training, updated_at
+                        """,
+                        (
+                            record["record_id_l"],
+                            record["record_id_r"],
+                            record["label"],
+                            record["reviewer"],
+                            record["reviewer_note"],
+                            record["used_for_training"],
+                        ),
+                    )
+                    row = cur.fetchone()
+                    synced = row is not None
+                    if row:
+                        persisted = dict(zip(GOLD_LABEL_COLUMNS, row))
+                        if hasattr(persisted["updated_at"], "isoformat"):
+                            persisted["updated_at"] = persisted["updated_at"].isoformat()
+                        persisted["used_for_training"] = bool(persisted["used_for_training"])
+                        record.update(persisted)
+    except Exception:
+        synced = False
+
+    _write_gold_label_local(record)
+    return {"record": record, "supabase_synced": synced}
+
+
+def load_dashboard_gold_labels():
+    """Gold label manusia dari dashboard. Supabase dulu, fallback ke mirror lokal."""
+    rows = []
+    try:
+        rows = query_review_audit(
+            """
+            SELECT record_id_l, record_id_r, label, reviewer, reviewer_note,
+                   used_for_training, updated_at
+            FROM public.nexus_gold_labels
+            """
+        )
+    except HTTPException:
+        rows = []
+    if not rows and GOLD_LABELS_PATH.exists():
+        import csv
+        with GOLD_LABELS_PATH.open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+
+    if not rows:
+        return pd.DataFrame(columns=["record_id_l", "record_id_r", "label", "used_for_training"])
+
+    frame = pd.DataFrame(rows)
+    for column in ("record_id_l", "record_id_r", "label", "reviewer", "reviewer_note"):
+        if column in frame.columns:
+            frame[column] = frame[column].astype(str)
+    frame["used_for_training"] = (
+        frame["used_for_training"].astype(str).str.lower().isin({"true", "1", "yes"})
+        if "used_for_training" in frame.columns else False
+    )
+    # Evaluasi memakai label 'match'/'no_match'
+    frame["label"] = frame["label"].str.upper().map(
+        {"MATCH": "match", "NON_MATCH": "no_match"}
+    ).fillna(frame["label"].str.lower())
+    frame = frame.dropna(subset=["record_id_l", "record_id_r", "label"])
+    frame = frame[frame["label"].isin(["match", "no_match"])]
+    frame = frame[~frame["used_for_training"]]
+    return frame[["record_id_l", "record_id_r", "label"]].reset_index(drop=True)
+
+
+def get_reviewed_pair_keys():
+    """Pasangan yang sudah diputuskan MATCH/NON_MATCH (untuk menyaring antrean)."""
+    keys = set()
+    try:
+        rows = query_review_audit(
+            """
+            SELECT record_id_l, record_id_r
+            FROM public.nexus_review_decision_audit
+            WHERE decision IN ('MATCH', 'NON_MATCH')
+            """
+        )
+        for row in rows:
+            keys.add(_gold_pair_key(row.get("record_id_l"), row.get("record_id_r")))
+    except HTTPException:
+        pass
+    if not keys:
+        import csv
+        mirror = PROJECT_ROOT / "data" / "labels" / "nexus_review_decisions.csv"
+        if mirror.exists():
+            with mirror.open("r", encoding="utf-8", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    if str(row.get("decision", "")).upper() in {"MATCH", "NON_MATCH"}:
+                        keys.add(_gold_pair_key(row.get("record_id_l", ""), row.get("record_id_r", "")))
+    return keys
+
+
 def read_job_registry():
     if not JOB_REGISTRY_PATH.exists():
         return {"jobs": []}
@@ -547,6 +717,29 @@ def enrich_job_for_api(job):
             result["review_count"] = None
             result["non_match_count"] = None
             result["decision_counts_source"] = "unavailable"
+
+    status = str(result.get("status", "Unknown")).lower()
+    stage_names = [
+        "Schema validation",
+        "Record ID generation",
+        "Standardization",
+        "Blocking",
+        "Probabilistic scoring",
+        "Decision & review outputs",
+        "Clustering & master record",
+    ]
+    if status == "completed":
+        result["pipeline_stages"] = [
+            {"name": name, "status": "completed" if index < 6 else "not_run"}
+            for index, name in enumerate(stage_names)
+        ]
+    else:
+        stage_status = "failed" if status in {"failed", "error"} else (
+            "running" if status in {"running", "processing"} else "pending"
+        )
+        result["pipeline_stages"] = [
+            {"name": name, "status": stage_status} for name in stage_names
+        ]
 
     if job.get("model_version"):
         result["model_version_source"] = "recorded"
@@ -877,18 +1070,182 @@ def prepare_upload_frame(frame, mapping=None):
     return out
 
 
-def get_predictions():
-    global _predictions_df, _predictions_mtime
-
-    if not PREDICTIONS_PATH.exists():
-        _predictions_df = None
-        _predictions_mtime = None
+def _get_redis_client():
+    global _redis_client
+    if not REDIS_URL:
         return None
-    mtime = PREDICTIONS_PATH.stat().st_mtime_ns
-    if _predictions_df is None or mtime != _predictions_mtime:
-        _predictions_df = pd.read_parquet(PREDICTIONS_PATH)
-        _predictions_mtime = mtime
-    return _predictions_df
+    if _redis_client is None:
+        try:
+            import redis
+            _redis_client = redis.from_url(REDIS_URL, socket_timeout=2, socket_connect_timeout=2)
+        except Exception:
+            return None
+    try:
+        _redis_client.ping()
+        return _redis_client
+    except Exception:
+        return None
+
+
+def invalidate_predictions_cache():
+    """Hapus cache Redis + cache proses setelah prediksi berubah."""
+    global _predictions_df, _predictions_mtime, _predictions_source, _predictions_db_failed_at
+    _predictions_df = None
+    _predictions_mtime = None
+    _predictions_source = None
+    _predictions_db_failed_at = 0.0
+    client = _get_redis_client()
+    if client is not None:
+        try:
+            client.delete(PREDICTIONS_CACHE_KEY)
+        except Exception:
+            pass
+
+
+def _load_predictions_from_supabase():
+    from api.db import get_supabase_connection
+
+    with get_supabase_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = '60000'")
+            cur.execute(
+                """
+                SELECT record_id_l, record_id_r, match_probability, decision, model_version
+                FROM public.predictions
+                """
+            )
+            columns = [column[0] for column in cur.description]
+            rows = cur.fetchall()
+    if not rows:
+        return None
+    frame = pd.DataFrame(rows, columns=columns)
+    required = {"record_id_l", "record_id_r", "decision"}
+    if not required.issubset(frame.columns):
+        return None
+    return frame
+
+
+def _read_predictions_parquet():
+    if not PREDICTIONS_PATH.exists():
+        return None
+    return pd.read_parquet(PREDICTIONS_PATH)
+
+
+def _fetch_predictions_page(decision=None, q=None, page=1, per_page=50, exclude_reviewed=False):
+    """
+    Query satu halaman langsung ke Postgres agar antrean tidak memuat 700k+ row.
+    Return None jika tabel/kolom tidak tersedia.
+    """
+    from api.db import get_supabase_connection
+
+    where = ["1=1"]
+    params = []
+    if decision:
+        where.append("p.decision = %s")
+        params.append(decision)
+    if q:
+        where.append("(p.record_id_l ILIKE %s OR p.record_id_r ILIKE %s)")
+        params.extend([f"%{q}%", f"%{q}%"])
+    if exclude_reviewed:
+        where.append(
+            """
+            NOT EXISTS (
+                SELECT 1 FROM public.nexus_review_decision_audit a
+                WHERE a.decision IN ('MATCH', 'NON_MATCH')
+                  AND (
+                      (a.record_id_l = p.record_id_l AND a.record_id_r = p.record_id_r)
+                      OR (a.record_id_l = p.record_id_r AND a.record_id_r = p.record_id_l)
+                  )
+            )
+            """
+        )
+    where_sql = " AND ".join(where)
+    offset = (page - 1) * per_page
+
+    with get_supabase_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = '30000'")
+            cur.execute(f"SELECT COUNT(*) FROM public.predictions p WHERE {where_sql}", params)
+            total = int(cur.fetchone()[0])
+            cur.execute(
+                f"""
+                SELECT p.record_id_l, p.record_id_r, p.match_probability,
+                       p.decision, p.model_version
+                FROM public.predictions p
+                WHERE {where_sql}
+                ORDER BY p.record_id_l, p.record_id_r
+                LIMIT %s OFFSET %s
+                """,
+                params + [per_page, offset],
+            )
+            columns = [column[0] for column in cur.description]
+            rows = cur.fetchall()
+    return {"rows": [dict(zip(columns, row)) for row in rows], "total": total}
+
+
+def get_predictions():
+    """
+    Data penuh untuk evaluasi/statistik.
+    Default `PREDICTIONS_FULL_SOURCE=parquet` agar evaluasi 722k row cepat.
+    Set `PREDICTIONS_FULL_SOURCE=supabase` untuk memaksa baca penuh dari Postgres.
+    Antrean/API prediksi tetap memakai query paginasi ke Postgres.
+    """
+    global _predictions_df, _predictions_mtime, _predictions_source, _predictions_db_failed_at
+
+    # Cache proses (termasuk override manual dari test)
+    if _predictions_df is not None and _predictions_source is None:
+        return _predictions_df
+
+    if PREDICTIONS_FULL_SOURCE != "supabase":
+        frame = _read_predictions_parquet()
+        _predictions_df = frame
+        _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns if frame is not None else None
+        _predictions_source = "parquet" if frame is not None else None
+        return frame
+
+    # Cache Redis lintas proses
+    client = _get_redis_client()
+    if client is not None:
+        try:
+            cached = client.get(PREDICTIONS_CACHE_KEY)
+            if cached:
+                _predictions_df = pd.read_parquet(io.BytesIO(cached))
+                _predictions_mtime = None
+                _predictions_source = "redis"
+                return _predictions_df
+        except Exception:
+            pass
+
+    if _predictions_df is not None and _predictions_source == "supabase":
+        return _predictions_df
+
+    now = datetime.now(timezone.utc).timestamp()
+    if now - _predictions_db_failed_at > 30:
+        try:
+            frame = _load_predictions_from_supabase()
+            if frame is not None and not frame.empty:
+                _predictions_df = frame
+                _predictions_mtime = None
+                _predictions_source = "supabase"
+                if client is not None:
+                    try:
+                        buffer = io.BytesIO()
+                        frame.to_parquet(buffer, index=False)
+                        client.setex(PREDICTIONS_CACHE_KEY, PREDICTIONS_CACHE_TTL, buffer.getvalue())
+                    except Exception:
+                        pass
+                return _predictions_df
+        except Exception as exc:
+            logger.warning("Supabase predictions unavailable, using parquet fallback: %s", exc)
+            _predictions_db_failed_at = now
+
+    frame = _read_predictions_parquet()
+    _predictions_df = frame
+    _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns if frame is not None else None
+    _predictions_source = "parquet" if frame is not None else None
+    return frame
 
 
 def get_customers():
@@ -1046,6 +1403,28 @@ def pair_detail(id1: str, id2: str, request: Request):
 
 
 
+def _update_prediction_decision_in_supabase(record_id_l, record_id_r, decision):
+    """Sinkronkan keputusan review ke tabel predictions di Supabase (best effort)."""
+    try:
+        from api.db import get_supabase_connection
+
+        with get_supabase_connection() as conn:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE public.predictions
+                        SET decision = %s, updated_at = NOW()
+                        WHERE (record_id_l = %s AND record_id_r = %s)
+                           OR (record_id_l = %s AND record_id_r = %s)
+                        """,
+                        (decision, record_id_l, record_id_r, record_id_r, record_id_l),
+                    )
+        invalidate_predictions_cache()
+    except Exception as exc:
+        logger.warning("Could not sync review decision to Supabase predictions: %s", exc)
+
+
 @app.post("/api/pair/{id1}/{id2}/decision")
 def pair_decision(
     id1: str,
@@ -1103,14 +1482,29 @@ def pair_decision(
     }
     audit_result = persist_review_decision_to_supabase(audit)
 
+    # Keputusan final masuk audit lalu gold label terkurasi. REVIEW hanya audit.
+    try:
+        gold_label_result = _save_gold_label({
+            **audit,
+            "source": "review_ui",
+            "split": data.get("split"),
+        })
+    except Exception as error:
+        logger.warning("Gold label not saved: %s", error)
+        gold_label_result = None
+
     # Keputusan manusia menggantikan keputusan model pada prediction aktif.
     # MATCH/NON_MATCH keluar dari queue; REVIEW tetap tertunda.
-    global _predictions_df, _predictions_mtime
+    global _predictions_df, _predictions_mtime, _predictions_source
     df.loc[mask, "decision"] = decision
     PREDICTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(PREDICTIONS_PATH, index=False)
     _predictions_df = df
     _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns
+    if _predictions_source == "supabase":
+        _update_prediction_decision_in_supabase(
+            audit["record_id_l"], audit["record_id_r"], decision
+        )
 
     return JSONResponse({
         "status": "saved" if audit_result["created"] else "duplicate",
@@ -1120,6 +1514,7 @@ def pair_decision(
         "scope": scope,
         "request_id": request_id,
         "supabase_sync": {"synced": True, "pair_id": audit_result["pair_id"]},
+        "gold_label": gold_label_result,
         "audit": audit_result["record"],
     })
 
@@ -1843,12 +2238,8 @@ def supabase_ingest(data: dict, request: Request):
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 50000:
         raise HTTPException(status_code=422, detail="limit must be between 1 and 50000")
 
-    # Hanya tabel berisi record sumber yang boleh menjadi input deduplikasi.
-    # master_customer_current adalah hasil dedup, jangan diproses ulang sebagai input.
-    allowed_ingest_tables = {
-        "customers",
-        "processed_customers",
-    }
+    # Tabel boleh berperan sebagai input maupun output. Validasi schema tetap wajib.
+    allowed_ingest_tables = set(SUPABASE_TABLES)
     if table not in allowed_ingest_tables:
         raise HTTPException(
             status_code=422,
@@ -2246,7 +2637,16 @@ def database_tables(request: Request):
     payload = json.loads(supabase_tables(request).body)
     payload["tables"] = [t for t in payload["tables"] if t in SUPABASE_TABLES]
     payload["total"] = len(payload["tables"])
-    payload["ingestible_tables"] = ["customers", "processed_customers"]
+    payload["ingestible_tables"] = [
+        "customers",
+        "processed_customers",
+        "master_customer_current",
+        "entity_map",
+        "entity_membership",
+        "entity_conflict",
+        "dedup_outputs",
+        "review_queue_records",
+    ]
     return JSONResponse(payload)
 
 
@@ -2357,6 +2757,72 @@ async def upload_dataset(
         target.unlink(missing_ok=True)
         raise
     return JSONResponse({"status": "uploaded", "dataset": dataset})
+
+
+def sync_predictions_to_supabase(predictions):
+    """
+    Upsert hasil run baru ke public.predictions (batch) agar API/antrean
+    langsung memakai hasil run terbaru.
+    """
+    required = {"record_id_l", "record_id_r", "decision"}
+    if not required.issubset(predictions.columns):
+        raise HTTPException(
+            status_code=500,
+            detail="Splink output is missing required prediction columns",
+        )
+    from api.db import get_supabase_connection
+    from psycopg2.extras import execute_values
+
+    model_version = read_model_version() or "splink-5.0.0"
+    rows = []
+    for row in predictions.to_dict(orient="records"):
+        record_id_l = str(row["record_id_l"])
+        record_id_r = str(row["record_id_r"])
+        if not record_id_l or not record_id_r:
+            continue
+        rows.append((
+            record_id_l,
+            record_id_r,
+            clean_pair_probability(row.get("match_probability")),
+            str(row["decision"]),
+            model_version,
+        ))
+    if not rows:
+        return 0
+
+    with get_supabase_connection() as conn:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS public.predictions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        record_id_l TEXT NOT NULL,
+                        record_id_r TEXT NOT NULL,
+                        match_probability DOUBLE PRECISION,
+                        decision TEXT NOT NULL CHECK (decision IN ('MATCH','NON_MATCH','REVIEW')),
+                        model_version TEXT,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        UNIQUE (record_id_l, record_id_r)
+                    )
+                """)
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO public.predictions
+                        (record_id_l, record_id_r, match_probability, decision, model_version)
+                    VALUES %s
+                    ON CONFLICT (record_id_l, record_id_r) DO UPDATE
+                    SET match_probability = EXCLUDED.match_probability,
+                        decision = EXCLUDED.decision,
+                        model_version = EXCLUDED.model_version,
+                        updated_at = NOW()
+                    """,
+                    rows,
+                    page_size=5000,
+                )
+    invalidate_predictions_cache()
+    return len(rows)
 
 
 def persist_predictions_to_supabase(predictions):
@@ -2556,9 +3022,14 @@ def create_job(request: Request, data: dict):
         pred_df.to_parquet(PREDICTIONS_PATH, index=False)
         from src.config import write_meta
         write_meta(PREDICTIONS_PATH, **run_meta)
-        global _predictions_df, _predictions_mtime, _customers_df, _customers_mtime
+        global _predictions_df, _predictions_mtime, _predictions_source, _customers_df, _customers_mtime
         _predictions_df = pred_df
         _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns
+        _predictions_source = "parquet"
+        try:
+            sync_predictions_to_supabase(pred_df)
+        except Exception as exc:
+            logger.warning("Could not sync new run predictions to Supabase: %s", exc)
 
         PROCESSED_DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
         std_df.to_parquet(PROCESSED_DATA_PATH, index=False)
@@ -2600,7 +3071,7 @@ def create_job(request: Request, data: dict):
         reg["jobs"].insert(0, job_record)
         write_job_registry(reg)
 
-        return JSONResponse({"status": "success", "job": job_record})
+        return JSONResponse({"status": "success", "job": enrich_job_for_api(job_record)})
 
     except HTTPException as exc:
         duration = round(time.perf_counter() - started, 2)
@@ -3026,11 +3497,140 @@ def _get_version_trend():
     return trend
 
 
+def _pair_key(record_id_l, record_id_r):
+    left, right = sorted((str(record_id_l), str(record_id_r)))
+    return f"{left}|{right}"
+
+
+def _label_split(pair_key, override=None):
+    """Deterministic 80/20 split; eval labels remain independent of train labels."""
+    if override in {"train", "eval"}:
+        return override, "manual"
+    import hashlib
+    bucket = int(hashlib.sha256(f"gold-label-v1:{pair_key}".encode()).hexdigest()[:8], 16) % 10
+    return ("eval" if bucket < 2 else "train"), "hash_v1"
+
+
+def _save_gold_label(record):
+    """Upsert one active human label in Supabase; REVIEW is audit-only."""
+    if record["decision"] not in {"MATCH", "NON_MATCH"}:
+        return None
+    pair_key = _pair_key(record["record_id_l"], record["record_id_r"])
+    split, split_method = _label_split(pair_key, record.get("split"))
+    left, right = sorted((str(record["record_id_l"]), str(record["record_id_r"])))
+    try:
+        from api.db import get_supabase_connection
+
+        with get_supabase_connection() as conn:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        UPDATE public.gold_labels
+                        SET is_active = FALSE, updated_at = NOW()
+                        WHERE pair_key = %s AND is_active
+                    """, (pair_key,))
+                    cur.execute("""
+                        INSERT INTO public.gold_labels
+                            (pair_key, record_id_l, record_id_r, label, source, reviewer,
+                             reason, reviewed_at, model_version, prediction_at_decision,
+                             split, split_method)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,NOW(),%s,%s,%s,%s)
+                        RETURNING label_id, split
+                    """, (pair_key, left, right, record["decision"],
+                          record.get("source", "review_ui"), record.get("reviewer"),
+                          record.get("reason", ""), record.get("model_version"),
+                          record.get("match_probability"), split, split_method))
+                    label_id, actual_split = cur.fetchone()
+        return {"label_id": str(label_id), "split": actual_split}
+    except Exception:
+        # Tabel gold_labels belum tentu ada; simpan ke nexus_gold_labels + mirror lokal.
+        return save_gold_label_to_supabase({
+            **record,
+            "label": record["decision"],
+            "reviewer_note": record.get("reason", ""),
+        })
+
+
+def _load_holdout_gold_labels():
+    """Return only independently held-out, active labels for evaluation."""
+    try:
+        from api.db import get_supabase_connection
+
+        with get_supabase_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT record_id_l, record_id_r, label
+                    FROM public.gold_labels
+                    WHERE is_active = TRUE AND split = 'eval'
+                """)
+                rows = cur.fetchall()
+    except Exception:
+        rows = []
+    holdout_df = pd.DataFrame(rows, columns=["record_id_l", "record_id_r", "label"])
+    if holdout_df.empty:
+        return holdout_df
+    pair_key = holdout_df.apply(
+        lambda row: tuple(sorted((str(row["record_id_l"]), str(row["record_id_r"])))),
+        axis=1,
+    )
+    return holdout_df.assign(_pair=pair_key).drop_duplicates("_pair").drop(columns="_pair")
+
+
+def _normalize_eval_labels(frame):
+    columns = ["record_id_l", "record_id_r", "label"]
+    if frame is None or getattr(frame, "empty", True) or not set(columns).issubset(frame.columns):
+        return pd.DataFrame(columns=columns)
+    out = frame[columns].copy()
+    out["record_id_l"] = out["record_id_l"].astype(str).str.strip()
+    out["record_id_r"] = out["record_id_r"].astype(str).str.strip()
+    out["label"] = out["label"].astype(str).str.lower().str.strip()
+    out = out[out["label"].isin(["match", "no_match"])]
+    return out[(out["record_id_l"] != "") & (out["record_id_r"] != "")]
+
+
+def _load_evaluation_gold_labels():
+    """Metrik hanya dari holdout aktif; file CSV lama bukan gold evaluasi."""
+    holdout = _normalize_eval_labels(_load_holdout_gold_labels())
+    if holdout.empty:
+        return holdout, []
+    return holdout, ["public.gold_labels (split=eval)"]
+
+
+def _evaluation_entity_monitoring():
+    """Monitoring operasional entity. BUKAN ground truth akurasi (precision/recall)."""
+    try:
+        from api.db import get_supabase_connection
+
+        with get_supabase_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*), COUNT(DISTINCT entity_id) FROM public.entity_map")
+                entity_rows, entity_count = cur.fetchone()
+                cur.execute("SELECT COUNT(*) FROM public.entity_membership")
+                membership_rows = cur.fetchone()[0]
+                cur.execute("SELECT COUNT(*) FROM public.master_customer_current")
+                master_rows = cur.fetchone()[0]
+        return {
+            "entity_map_rows": int(entity_rows or 0),
+            "entity_count": int(entity_count or 0),
+            "entity_membership_rows": int(membership_rows or 0),
+            "master_customer_rows": int(master_rows or 0),
+            "note": "Monitoring operasional saja; bukan ground truth akurasi.",
+        }
+    except Exception:
+        return {
+            "entity_map_rows": 0,
+            "entity_count": 0,
+            "entity_membership_rows": 0,
+            "master_customer_rows": 0,
+            "note": "Monitoring entity tidak tersedia; bukan ground truth akurasi.",
+        }
+
+
 @app.get("/api/evaluation")
 def evaluation_metrics(request: Request):
     require_api_key(request)
-    gold_path = PROJECT_ROOT / "data" / "labels" / "gold_labels_upgraded.csv"
     version_trend = _get_version_trend()
+    monitoring = _evaluation_entity_monitoring()
 
     preds_df = get_predictions()
     prediction_source = "active_predictions"
@@ -3054,42 +3654,37 @@ def evaluation_metrics(request: Request):
             "history": [],
             "version_trend": version_trend,
             "prediction_source": prediction_source,
+            "monitoring": monitoring,
             "timestamp": pd.Timestamp.now("UTC").isoformat(),
         })
 
     if "decision" not in preds_df.columns and "match_probability" in preds_df.columns:
         preds_df = add_decision_dynamic(preds_df.copy(), MATCH_THRESHOLD, REVIEW_THRESHOLD)
 
-    if not gold_path.exists():
+    gold_df, gold_sources = _load_evaluation_gold_labels()
+    if gold_df.empty:
         return JSONResponse({
             "status": "unavailable",
-            "detail": f"Gold labels tidak ditemukan: {gold_path.name}",
+            "detail": "Gold labels belum tersedia.",
             "precision": None,
             "recall": None,
             "f1": None,
             "review_rate": float((preds_df["decision"] == "REVIEW").mean()) if "decision" in preds_df.columns else None,
             "evaluation_samples": 0,
+            "holdout_samples": 0,
             "history": [],
             "version_trend": version_trend,
             "prediction_source": prediction_source,
+            "gold_source": None,
+            "monitoring": monitoring,
             "timestamp": pd.Timestamp.now("UTC").isoformat(),
         })
 
     try:
-        gold_df = pd.read_csv(gold_path)
-        required_gold = {"record_id_l", "record_id_r", "label"}
         required_pred = {"record_id_l", "record_id_r", "decision"}
-        if not required_gold.issubset(gold_df.columns):
-            missing = sorted(required_gold - set(gold_df.columns))
-            raise ValueError(f"Kolom gold labels hilang: {missing}")
         if not required_pred.issubset(preds_df.columns):
             missing = sorted(required_pred - set(preds_df.columns))
             raise ValueError(f"Kolom prediction hilang: {missing}")
-
-        gold_df = gold_df[["record_id_l", "record_id_r", "label"]].copy()
-        gold_df["record_id_l"] = gold_df["record_id_l"].astype(str)
-        gold_df["record_id_r"] = gold_df["record_id_r"].astype(str)
-        gold_df["label"] = gold_df["label"].astype(str).str.lower()
 
         pred_cols = ["record_id_l", "record_id_r", "decision"]
         if "match_probability" in preds_df.columns:
@@ -3098,7 +3693,13 @@ def evaluation_metrics(request: Request):
         pred_eval["record_id_l"] = pred_eval["record_id_l"].astype(str)
         pred_eval["record_id_r"] = pred_eval["record_id_r"].astype(str)
 
-        merged = pd.merge(gold_df, pred_eval, on=["record_id_l", "record_id_r"], how="inner")
+        gold_df = gold_df.assign(_pair=gold_df.apply(
+            lambda row: tuple(sorted((row["record_id_l"], row["record_id_r"]))), axis=1
+        ))
+        pred_eval = pred_eval.assign(_pair=pred_eval.apply(
+            lambda row: tuple(sorted((row["record_id_l"], row["record_id_r"]))), axis=1
+        ))
+        merged = pd.merge(gold_df, pred_eval, on="_pair", how="inner", suffixes=("_gold", "_pred"))
         if merged.empty:
             return JSONResponse({
                 "status": "unavailable",
@@ -3111,7 +3712,8 @@ def evaluation_metrics(request: Request):
                 "history": [],
                 "version_trend": version_trend,
                 "prediction_source": prediction_source,
-                "gold_source": gold_path.name,
+                "gold_source": " + ".join(gold_sources),
+                "monitoring": monitoring,
                 "timestamp": pd.Timestamp.now("UTC").isoformat(),
             })
 
@@ -3132,11 +3734,19 @@ def evaluation_metrics(request: Request):
             "f1": round(f1, 6),
             "review_rate": round(review_rate, 6),
             "evaluation_samples": int(len(merged)),
+            "holdout_samples": int(len(merged)),
+            "training_pool_samples": None,
+            "holdout_split": "public.gold_labels.split=eval" if any(
+                "public.gold_labels" in source for source in gold_sources
+            ) else " + ".join(gold_sources),
             "confusion_matrix": {"tp": tp, "fp": fp, "fn": fn, "tn": tn},
-            "history": [],
+            "history": _compute_metrics_at_thresholds(
+                merged, merged, [REVIEW_THRESHOLD, MATCH_THRESHOLD]
+            ) if "match_probability" in merged.columns else [],
             "version_trend": version_trend,
             "prediction_source": prediction_source,
-            "gold_source": gold_path.name,
+            "gold_source": "+".join(gold_sources),
+            "monitoring": monitoring,
             "timestamp": pd.Timestamp.now("UTC").isoformat(),
         })
     except Exception as exc:
@@ -3152,9 +3762,162 @@ def evaluation_metrics(request: Request):
             "history": [],
             "version_trend": version_trend,
             "prediction_source": prediction_source,
-            "gold_source": gold_path.name if gold_path.exists() else None,
+            "gold_source": "public.gold_labels (split=eval)",
+            "monitoring": monitoring,
             "timestamp": pd.Timestamp.now("UTC").isoformat(),
         })
+
+
+@app.get("/api/predictions")
+def list_predictions(
+    request: Request,
+    decision: str = Query(None),
+    q: str = Query(None),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=500),
+):
+    require_api_key(request)
+    decision = decision.upper() if isinstance(decision, str) else None
+    q = q.strip() if isinstance(q, str) else None
+
+    try:
+        result = _fetch_predictions_page(
+            decision=decision, q=q, page=page, per_page=per_page
+        )
+        if result is not None:
+            return JSONResponse({
+                "pairs": result["rows"],
+                "total": result["total"],
+                "page": page,
+                "per_page": per_page,
+                "source": "supabase",
+            })
+    except Exception as exc:
+        logger.warning("Paginated predictions query failed, using in-memory data: %s", exc)
+
+    df = get_predictions()
+    if df is None:
+        raise HTTPException(status_code=404, detail="No predictions found")
+
+    if decision:
+        df = df[df["decision"].astype(str).str.upper() == decision]
+    if q:
+        mask = (
+            df["record_id_l"].astype(str).str.contains(q, na=False, regex=False)
+            | df["record_id_r"].astype(str).str.contains(q, na=False, regex=False)
+        )
+        df = df[mask]
+
+    total = int(len(df))
+    start = (page - 1) * per_page
+    page_df = df.iloc[start:start + per_page]
+    columns = [
+        column for column in
+        ("record_id_l", "record_id_r", "match_probability", "decision", "model_version")
+        if column in page_df.columns
+    ]
+    return JSONResponse({
+        "pairs": page_df[columns].to_dict("records"),
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "source": _predictions_source or "unavailable",
+    })
+
+
+@app.get("/api/predictions/source")
+def predictions_source(request: Request):
+    require_api_key(request)
+    return JSONResponse({
+        "source": _predictions_source or "unavailable",
+        "full_source": PREDICTIONS_FULL_SOURCE,
+        "redis_configured": bool(REDIS_URL),
+        "cache_ttl_seconds": PREDICTIONS_CACHE_TTL,
+    })
+
+
+@app.post("/api/predictions/refresh")
+def refresh_predictions(request: Request):
+    require_api_key(request)
+    invalidate_predictions_cache()
+    frame = get_predictions()
+    return JSONResponse({
+        "status": "refreshed",
+        "rows": int(len(frame)) if frame is not None else 0,
+        "source": _predictions_source or "unavailable",
+    })
+
+
+@app.get("/api/gold-labels")
+def get_gold_labels(
+    request: Request,
+    split: str | None = Query(None),
+    active: bool = Query(True),
+):
+    require_api_key(request)
+    if split not in {None, "train", "eval"}:
+        raise HTTPException(status_code=422, detail="split must be train or eval")
+    try:
+        from api.db import get_supabase_connection
+        with get_supabase_connection() as conn:
+            with conn.cursor() as cur:
+                where = ["is_active = %s"]
+                params = [active]
+                if split:
+                    where.append("split = %s")
+                    params.append(split)
+                cur.execute(f"""
+                    SELECT label_id, pair_key, record_id_l, record_id_r, label, source,
+                           reviewer, reason, reviewed_at, model_version,
+                           prediction_at_decision, split, split_method, is_active
+                    FROM public.gold_labels
+                    WHERE {' AND '.join(where)}
+                    ORDER BY reviewed_at DESC
+                """, tuple(params))
+                columns = [column[0] for column in cur.description]
+                labels = [dict(zip(columns, row)) for row in cur.fetchall()]
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Gold label storage is unavailable") from error
+    for row in labels:
+        for key, value in row.items():
+            if hasattr(value, "isoformat"):
+                row[key] = value.isoformat()
+            elif isinstance(value, uuid.UUID):
+                row[key] = str(value)
+    return JSONResponse({"status": "ok", "labels": labels, "total": len(labels)})
+
+
+@app.post("/api/gold-labels")
+def post_gold_label(data: dict, request: Request):
+    user = require_api_key(request)
+    decision = str(data.get("label") or data.get("decision") or "").upper()
+    record_id_l = str(data.get("record_id_l") or "").strip()
+    record_id_r = str(data.get("record_id_r") or "").strip()
+    if decision not in {"MATCH", "NON_MATCH"}:
+        raise HTTPException(status_code=422, detail="label must be MATCH or NON_MATCH")
+    if not record_id_l or not record_id_r or record_id_l == record_id_r:
+        raise HTTPException(status_code=422, detail="record_id_l and record_id_r must be different non-empty values")
+    requested_split = data.get("split")
+    if requested_split not in {None, "train", "eval"}:
+        raise HTTPException(status_code=422, detail="split must be train or eval")
+    source = str(data.get("source") or "api")
+    if source not in {"review_ui", "import", "migration", "api"}:
+        raise HTTPException(status_code=422, detail="source is not allowed")
+    try:
+        result = _save_gold_label({
+            "record_id_l": record_id_l,
+            "record_id_r": record_id_r,
+            "decision": decision,
+            "reviewer": user["id"],
+            "reason": str(data.get("reason") or "").strip(),
+            "source": source,
+            "model_version": read_model_version(),
+            "match_probability": clean_pair_probability(data.get("prediction_at_decision")),
+            "split": requested_split,
+        })
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Gold label storage is unavailable") from error
+    return JSONResponse({"status": "saved", "gold_label": result})
 
 
 @app.get("/api/pairs")
@@ -3166,22 +3929,58 @@ def pairs(
 ):
     """Get pairs with optional status filter."""
     require_api_key(request)
+    wanted = status.upper() if isinstance(status, str) else None
+
+    try:
+        result = _fetch_predictions_page(
+            decision=wanted,
+            page=page,
+            per_page=per_page,
+            exclude_reviewed=(wanted == "REVIEW"),
+        )
+        if result is not None:
+            return JSONResponse({
+                "pairs": [
+                    {
+                        "record_id_l": row["record_id_l"],
+                        "record_id_r": row["record_id_r"],
+                        "match_probability": row["match_probability"],
+                        "decision": row["decision"],
+                    }
+                    for row in result["rows"]
+                ],
+                "total": result["total"],
+                "page": page,
+                "per_page": per_page,
+                "source": "supabase",
+            })
+    except Exception as exc:
+        logger.warning("Paginated pairs query failed, using in-memory data: %s", exc)
+
     df = get_predictions()
     if df is None:
         raise HTTPException(status_code=404, detail="No predictions found")
-    
-    if status:
-        df = df[df["decision"] == status.upper()]
-    
+
+    reviewed_keys = get_reviewed_pair_keys()
+    if wanted:
+        df = df[df["decision"] == wanted].copy()
+        if wanted == "REVIEW" and reviewed_keys and not df.empty:
+            mask = df.apply(
+                lambda r: _gold_pair_key(r["record_id_l"], r["record_id_r"]) not in reviewed_keys,
+                axis=1,
+            )
+            df = df[mask]
+
+    total = len(df)
     start = (page - 1) * per_page
     end = start + per_page
-    
     df_page = df.iloc[start:end]
     return JSONResponse({
         "pairs": df_page[["record_id_l", "record_id_r", "match_probability", "decision"]].to_dict("records"),
-        "total": len(df),
+        "total": total,
         "page": page,
-        "per_page": per_page
+        "per_page": per_page,
+        "source": _predictions_source or "unavailable",
     })
 
 
