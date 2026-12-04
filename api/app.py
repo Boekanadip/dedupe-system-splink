@@ -3542,8 +3542,11 @@ def _save_gold_label(record):
                           record.get("match_probability"), split, split_method))
                     label_id, actual_split = cur.fetchone()
         return {"label_id": str(label_id), "split": actual_split}
-    except Exception:
-        # Tabel gold_labels belum tentu ada; simpan ke nexus_gold_labels + mirror lokal.
+    except Exception as exc:
+        # Hanya tabel yang belum dimigrasi (42P01) yang boleh jatuh ke fallback.
+        # Error DB lain (koneksi, constraint, permission) tetap dilempar.
+        if getattr(exc, "pgcode", None) != "42P01":
+            raise
         return save_gold_label_to_supabase({
             **record,
             "label": record["decision"],

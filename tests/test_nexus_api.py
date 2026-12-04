@@ -1569,3 +1569,38 @@ def test_nexus_rollback_invalidates_prediction_cache(monkeypatch, tmp_path):
 
     assert response.status_code == 200
     assert nexus_api._predictions_df is None
+
+
+def test_save_gold_label_falls_back_only_when_table_missing(monkeypatch):
+    import api.db as db
+
+    class DbError(Exception):
+        def __init__(self, pgcode):
+            super().__init__(pgcode)
+            self.pgcode = pgcode
+
+    def boom(code):
+        def _raise(*args, **kwargs):
+            raise DbError(code)
+        return _raise
+
+    fallback_calls = []
+    monkeypatch.setattr(
+        nexus_api,
+        "save_gold_label_to_supabase",
+        lambda record: fallback_calls.append(record) or {"fallback": True},
+    )
+    record = {
+        "decision": "MATCH",
+        "record_id_l": "a",
+        "record_id_r": "b",
+        "reviewer": "tester",
+    }
+
+    monkeypatch.setattr(db, "get_supabase_connection", boom("42P01"))
+    assert nexus_api._save_gold_label(record) == {"fallback": True}
+    assert fallback_calls
+
+    monkeypatch.setattr(db, "get_supabase_connection", boom("42501"))
+    with pytest.raises(DbError):
+        nexus_api._save_gold_label(record)
