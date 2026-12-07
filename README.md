@@ -174,6 +174,20 @@ Model membandingkan kolom terstandardisasi seperti `first_name_std`, `last_name_
 
 Evaluasi bermakna membutuhkan label manual, kasus typo, perubahan email/telepon/alamat.
 
+## Eksperimen
+
+| Dokumen | Untuk siapa | Isi |
+|---|---|---|
+| `docs/experiments/threshold_035_vs_084.md` | tim teknis | Hipotesis, setup, hasil, keterbatasan, langkah lanjut ambang MATCH 0.84 vs 0.35 |
+| `docs/experiments/evidence/threshold_eval_2026-12-07.json` | audit | Angka mentah, sumber, dan daftar kontradiksi dokumen lama |
+| `docs/stakeholders/ringkasan_threshold.md` |  | Ringkasan keputusan |
+
+Ringkasnya: menurunkan ambang MATCH ke 0.35 menaikkan recall 5,3 poin pada gold yang
+tercakup prediksi aktif, tetapi default belum diubah karena gold dipilih berdasarkan
+perilaku model. Angka precision/recall pada `docs/reports/final_eval_report.md` dan
+`outputs/threshold_report.md` tidak boleh dipakai sebagai performa model aktif; lihat
+bagian "Kenapa angka dokumen lain berbeda".
+
 ## Struktur utama
 
 ```text
