@@ -49,7 +49,10 @@ export const dedupApi = {
   refreshPredictions: () =>
     apiRequest("/api/predictions/refresh", { method: "POST" }),
 
-  getGoldLabels: () => apiRequest("/api/gold-labels"),
+  getGoldLabels: (split) => {
+    const query = split ? `?split=${encodeURIComponent(split)}` : "";
+    return apiRequest(`/api/gold-labels${query}`);
+  },
 
   saveGoldLabel: (payload) =>
     apiRequest("/api/gold-labels", {
@@ -111,6 +114,7 @@ export const dedupApi = {
     scope = "full",
     reviewer = "dashboard",
     reason = "",
+    split = "",
   ) =>
     apiRequest(
       `/api/pair/${encodeURIComponent(id1)}/${encodeURIComponent(id2)}/decision?scope=${encodeURIComponent(scope)}`,
@@ -120,6 +124,7 @@ export const dedupApi = {
           decision,
           reviewer,
           reason,
+          ...(split ? { split } : {}),
           request_id: crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`,
         }),
       },
@@ -227,8 +232,14 @@ export const dedupApi = {
       body: JSON.stringify(payload),
     }),
 
-  getSupabaseEntities: (limit = 50) =>
-    apiRequest(`/api/supabase/entities?limit=${encodeURIComponent(limit)}`),
+  getSupabaseEntities: ({ limit = 50, minMembers = 2, runId } = {}) => {
+    const query = new URLSearchParams({
+      limit: String(limit),
+      min_members: String(minMembers),
+    });
+    if (runId) query.set("run_id", runId);
+    return apiRequest(`/api/supabase/entities?${query}`);
+  },
 
   getSupabaseEntityMembers: (entityId) =>
     apiRequest(
