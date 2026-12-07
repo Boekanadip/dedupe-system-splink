@@ -434,6 +434,10 @@ function App() {
   const [reviewHistoryError, setReviewHistoryError] = useState('')
   const [reviewHistoryPage, setReviewHistoryPage] = useState(1)
   const [reviewHistoryTotal, setReviewHistoryTotal] = useState(0)
+  const [goldLabels, setGoldLabels] = useState([])
+  const [goldLabelsLoading, setGoldLabelsLoading] = useState(false)
+  const [goldLabelsError, setGoldLabelsError] = useState('')
+  const [goldSplitOverride, setGoldSplitOverride] = useState('auto')
   const [selectedReviewIds, setSelectedReviewIds] = useState(() => new Set())
   const [reviewerName, setReviewerName] = useState('')
   const [reviewReason, setReviewReason] = useState('')
@@ -532,6 +536,7 @@ function App() {
   const activityTrendRequest = useRef(0)
   const [outputDestinations, setOutputDestinations] = useState([])
   const [entities, setEntities] = useState([])
+  const [entitySummary, setEntitySummary] = useState({ total_entities: 0, total_clusters: 0, total_records: 0 })
   const [selectedEntity, setSelectedEntity] = useState(null)
   const [entityMembers, setEntityMembers] = useState([])
   const [entityMembersLoading, setEntityMembersLoading] = useState(false)
@@ -583,9 +588,6 @@ function App() {
             const s = await dedupApi.getRetrainStatus().catch(() => null)
             if (s?.status === 'running' || s?.running) setRetrainStatus('running')
           }
-        }
-        if (activePage === 'review' && !selectedReview) {
-          loadReviewQueue(1, false)
         }
         if (activePage === 'settings' && !settingsDirty && !settingsSaving) {
           const payload = await dedupApi.getWorkspaceSettings()
@@ -722,6 +724,19 @@ function App() {
       if (requestId === reviewHistoryRequest.current) setReviewHistoryLoading(false)
     }
   }
+  const loadGoldLabels = async () => {
+    setGoldLabelsLoading(true)
+    setGoldLabelsError('')
+    try {
+      const payload = await dedupApi.getGoldLabels()
+      setGoldLabels(payload.labels || [])
+    } catch (error) {
+      setGoldLabelsError(error.message || 'Failed to load gold labels')
+      setGoldLabels([])
+    } finally {
+      setGoldLabelsLoading(false)
+    }
+  }
   const loadReviewQueue = async (page = 1, append = false) => {
     const requestId = ++reviewQueueRequest.current
     setReviewQueueLoading(true)
@@ -847,12 +862,16 @@ function App() {
     if (reviewTab !== 'history') return
     loadReviewHistory(1, false)
   }, [reviewTab])
+  useEffect(() => {
+    if (reviewTab !== 'gold') return
+    loadGoldLabels()
+  }, [reviewTab])
   const loadEntities = async () => {
     setEntitiesLoading(true)
     setConflictsError('')
     try {
       const [entitiesRes, conflictsRes] = await Promise.all([
-        dedupApi.getSupabaseEntities().catch(() => ({ entities: [] })),
+        dedupApi.getSupabaseEntities({ minMembers: 2, limit: 200 }).catch(() => ({ entities: [] })),
         dedupApi.getSupabaseConflicts({
           status: conflictStatus || undefined,
           conflict_type: conflictType || undefined,
@@ -860,11 +879,15 @@ function App() {
       ])
       const ents = entitiesRes.entities || []
       setEntities(ents)
+      setEntitySummary({
+        total_entities: Number(entitiesRes.total_entities) || 0,
+        total_clusters: Number(entitiesRes.total_clusters) || 0,
+        total_records: Number(entitiesRes.total_records) || 0,
+      })
       setConflicts(conflictsRes.conflicts || [])
       setConflictsError(conflictsRes.error || '')
-      const visible = ents.filter(ent => (Number(ent.member_count) || 0) >= 2)
-      if (visible.length) {
-        selectEntity(visible[0])
+      if (ents.length) {
+        selectEntity(ents[0])
       } else {
         setSelectedEntity(null)
       }
@@ -1214,6 +1237,7 @@ function App() {
         'full',
         reviewerName.trim(),
         reviewReason.trim(),
+        goldSplitOverride === 'auto' ? '' : goldSplitOverride,
       )
       if (!['saved', 'duplicate'].includes(result?.status)) {
         throw new Error('The backend did not confirm the review decision.')
@@ -1221,7 +1245,11 @@ function App() {
       if (result.status === 'saved') {
         setSelectedReview(current => current?.id === selectedId ? { ...current, decision } : current)
         setReviews(current => current.map(item => item.id === selectedId ? { ...item, decision } : item))
-        flash(`Decision ${decision} saved to the review audit.`)
+        const gold = result.gold_label
+        flash(gold
+          ? `Decision ${decision} saved. Gold label split: ${gold.split}.`
+          : `Decision ${decision} saved to the review audit.`)
+        if (decision !== 'REVIEW') loadGoldLabels()
       } else {
         flash('This review request was already saved.')
       }
@@ -1390,67 +1418,374 @@ function App() {
     const distribution = liveStats
       ? [liveStats.matches, liveStats.review, liveStats.non_matches]
       : []
-    const distributionTotal = liveStats?.total_pairs || 0
+    const distributionTotal = liveStats ? (liveStats.matches + liveStats.review + liveStats.non_matches) : 0
     const percentage = value => distributionTotal
       ? `${((value / distributionTotal) * 100).toFixed(1)}%`
       : '—'
-    return <>
-      <PageHeader title={meta[0]} subtitle={meta[1]} actions={<><div className="date-control"><CalendarDays size={15}/>{formatDate(workspaceSettings.date_format, workspaceSettings.timezone)} <ChevronDown size={13}/></div><Button icon={Download} onClick={exportDashboardStats}>Export report</Button></>} />
-      <div className="welcome-strip"><div className="welcome-symbol"><Server size={20}/></div><div><b>{liveState === 'live' ? 'Live data from FastAPI' : liveState === 'offline' ? 'Backend unavailable' : 'Connecting to FastAPI…'}</b><p>{liveState === 'live' ? 'Overview KPIs come from /api/stats and /api/model/info.' : liveState === 'offline' ? `Backend connection failed: ${liveError}. Live dashboard data is unavailable.` : 'Waiting for the backend response.'}</p></div><span className="demo-badge">{liveState === 'live' ? 'LIVE' : liveState === 'offline' ? 'OFFLINE' : 'CONNECTING'}</span></div>
-      <div className="metrics-grid">
-        <MetricCard label="Pairs scored" value={liveStats ? liveStats.total_pairs.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : 'OFFLINE'} caption="from /api/stats" icon={Layers3} tone="blue" />
-        <MetricCard label="Matches" value={liveStats ? liveStats.matches.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : '—'} caption="match_threshold" icon={Workflow} tone="violet" />
-        <MetricCard label="Awaiting review" value={liveStats ? liveStats.review.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : '—'} caption="review queue" icon={ListChecks} tone="amber" trend="down" />
-        <MetricCard label="Non-matches" value={liveStats ? liveStats.non_matches.toLocaleString() : '—'} change={liveState === 'live' ? 'LIVE' : '—'} caption="from /api/stats" icon={CheckCheck} tone="mint" />
-      </div>
-      <div className="dashboard-grid">
-        <Card className="chart-card">
-          <div className="card-header">
-            <div><h3>Processing activity</h3><p>{activityRanges[trendRange].label} · records from /api/activity/trend</p></div>
-            <div className="chart-legend">
-              <span><i/> Processed records</span>
-              <label className="chart-range"><span className="sr-only">Activity period</span><select value={trendRange} onChange={event => setTrendRange(event.target.value)}>{Object.entries(activityRanges).map(([key, range]) => <option key={key} value={key}>{range.label}</option>)}</select></label>
-              <button className="icon-button" aria-label="Refresh processing activity" disabled={activityTrendLoading} onClick={() => setTrendRefresh(tick => tick + 1)}><RefreshCw size={15}/></button>
-            </div>
+    return (
+      <>
+        <PageHeader
+          title={meta[0]}
+          subtitle={meta[1]}
+          actions={
+            <>
+              <div className="date-control">
+                <CalendarDays size={15} />
+                {formatDate(
+                  workspaceSettings.date_format,
+                  workspaceSettings.timezone,
+                )}{" "}
+                <ChevronDown size={13} />
+              </div>
+              <Button icon={Download} onClick={exportDashboardStats}>
+                Export report
+              </Button>
+            </>
+          }
+        />
+        <div className="welcome-strip">
+          <div className="welcome-symbol">
+            <Server size={20} />
           </div>
-          {activityTrendError ? <div className="empty-state small-empty"><CircleAlert size={20}/><b>Activity trend unavailable</b><span>{activityTrendError}. Use refresh to retry.</span></div>
-            : activityTrendLoading && !activityTrend.length ? <div className="empty-state small-empty"><RefreshCw size={20}/><b>Loading activity trend…</b><span>Reading /api/activity/trend</span></div>
-            : activityTrend.length ? <ActivityTrendChart points={activityTrend} interval={activityRanges[trendRange].interval}/>
-            : <div className="empty-state small-empty"><CircleAlert size={20}/><b>No activity recorded</b><span>No processing activity in the selected period.</span></div>}
-          <div className="chart-foot"><span><i className="legend-dot blue"/> Total processed <b>{activityTrendMeta ? activityTrendMeta.total.toLocaleString() : '—'}</b></span><span><i className="legend-dot pale"/> Average / {activityRanges[trendRange].interval === 'hour' ? 'hour' : 'day'} <b>{activityTrendMeta ? activityTrendMeta.average.toLocaleString() : '—'}</b></span></div>
-        </Card>
-        <Card className="distribution-card">
-          <div className="card-header"><div><h3>Decision distribution</h3><p>{liveStats ? 'Current prediction decision counts' : 'Live prediction data required'}</p></div><button className="icon-button" aria-label="Open evaluation" onClick={() => navigate('analytics')}><ArrowRight size={16}/></button></div>
-          {distributionTotal > 0 ? (
-            <div className="donut-wrap">
-              <Donut segments={distribution} total={distributionTotal}/>
-              <div className="donut-legend">
-                <div><i className="green"/><span>Matched</span><b>{percentage(distribution[0])}</b></div>
-                <div><i className="amber"/><span>Review</span><b>{percentage(distribution[1])}</b></div>
-                <div><i className="grey"/><span>Non-match</span><b>{percentage(distribution[2])}</b></div>
+          <div>
+            <b>
+              {liveState === "live"
+                ? "Live data dari backend"
+                : liveState === "offline"
+                  ? "Backend tidak tersedia"
+                  : "Menghubungkan ke backend…"}
+            </b>
+            <p>
+              {liveState === "live"
+                ? "Overview mengikuti hasil run pipeline terakhir."
+                : liveState === "offline"
+                  ? `Koneksi backend gagal: ${liveError}. Data overview tidak tersedia.`
+                  : "Menunggu respons backend."}
+            </p>
+          </div>
+          <span className="demo-badge">
+            {liveState === "live"
+              ? "LIVE"
+              : liveState === "offline"
+                ? "OFFLINE"
+                : "CONNECTING"}
+          </span>
+        </div>
+        <div className="metrics-grid">
+          <MetricCard
+            label="Pairs scored"
+            value={liveStats ? liveStats.total_pairs.toLocaleString() : "—"}
+            change={liveState === "live" ? "LIVE" : "OFFLINE"}
+            caption="hasil run pipeline terakhir"
+            icon={Layers3}
+            tone="blue"
+          />
+          <MetricCard
+            label="Matches"
+            value={liveStats ? liveStats.matches.toLocaleString() : "—"}
+            change={liveState === "live" ? "LIVE" : "—"}
+            caption="match_threshold"
+            icon={Workflow}
+            tone="violet"
+          />
+          <MetricCard
+            label="Awaiting review"
+            value={liveStats ? liveStats.review.toLocaleString() : "—"}
+            change={liveState === "live" ? "LIVE" : "—"}
+            caption="review queue"
+            icon={ListChecks}
+            tone="amber"
+            trend="down"
+          />
+          <MetricCard
+            label="Non-matches"
+            value={liveStats ? liveStats.non_matches.toLocaleString() : "—"}
+            change={liveState === "live" ? "LIVE" : "—"}
+            caption="hasil run terakhir"
+            icon={CheckCheck}
+            tone="mint"
+          />
+        </div>
+        <div className="dashboard-grid">
+          <Card className="chart-card">
+            <div className="card-header">
+              <div>
+                <h3>Processing activity</h3>
+                <p>
+                  {activityRanges[trendRange].label} · records from
+                  /api/activity/trend
+                </p>
+              </div>
+              <div className="chart-legend">
+                <span>
+                  <i /> Processed records
+                </span>
+                <label className="chart-range">
+                  <span className="sr-only">Activity period</span>
+                  <select
+                    value={trendRange}
+                    onChange={(event) => setTrendRange(event.target.value)}
+                  >
+                    {Object.entries(activityRanges).map(([key, range]) => (
+                      <option key={key} value={key}>
+                        {range.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  className="icon-button"
+                  aria-label="Refresh processing activity"
+                  disabled={activityTrendLoading}
+                  onClick={() => setTrendRefresh((tick) => tick + 1)}
+                >
+                  <RefreshCw size={15} />
+                </button>
               </div>
             </div>
-          ) : <div className="empty-state small-empty"><SearchX size={20}/><b>Distribution unavailable</b><span>Load prediction data from FastAPI to see decision counts.</span></div>}
-          <div className="distribution-note"><CircleAlert size={14}/> Counts reflect current predictions, not independently validated model quality.</div>
-        </Card>
-        <Card className="runs-card">
-          <div className="card-header"><div><h3>Recent processing runs</h3><p>Backend job registry</p></div><button className="text-link" onClick={() => navigate('history')}>View all <ArrowRight size={14}/></button></div>
-          <div className="compact-run-list">
-            {runs.slice(0, 4).map(run => <div className="compact-run" key={run.id}><div className="run-symbol"><Workflow size={16}/></div><div className="compact-run-main"><b>{run.id} <span>· {run.dataset}</span></b><small>{run.started}</small></div><StatusPill value={run.status}/></div>)}
-            {runs.length === 0 && <div className="empty-state small-empty"><SearchX size={20}/><b>No processing runs</b><span>The backend job registry has no recorded runs.</span></div>}
-          </div>
-        </Card>
-        <Card className="activity-card">
-          <div className="card-header"><div><h3>Workspace activity</h3><p>Audit-backed events</p></div></div>
-          <div className="activity-list">{activityFeed.length ? activityFeed.map((item, index) => {
-            const Icon = item.icon || (item.type === 'review' ? ListChecks : (item.type === 'dataset' ? Table2 : Workflow))
-            const formattedTime = item.time ? new Date(item.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'
-            return <div className="activity-item" key={index}><span className={`activity-symbol ${item.tone}`}><Icon size={15}/></span><div><b>{item.title}</b><p>{item.detail}</p></div><small>{formattedTime}</small></div>
-          }) : <div className="empty-state small-empty"><SearchX size={20}/><b>No activity events</b><span>No audit events recorded yet.</span></div>}</div>
-        </Card>
-      </div>
-      <div className="bottom-grid"><Card className="quick-card"><div className="card-header"><div><h3>Quick actions</h3><p>Start a common data task</p></div></div><div className="quick-actions"><button onClick={() => navigate('sources')}><span className="quick-icon blue"><CloudUpload size={18}/></span><b>Import data</b><small>Upload a file or connect a source</small><ArrowRight size={16}/></button><button onClick={() => navigate('processing')}><span className="quick-icon violet"><Play size={18}/></span><b>New processing run</b><small>Configure and execute a pipeline</small><ArrowRight size={16}/></button><button onClick={() => navigate('review')}><span className="quick-icon amber"><ListChecks size={18}/></span><b>Review matches</b><small>Resolve uncertain record pairs</small><ArrowRight size={16}/></button></div></Card><Card className="engine-card"><div className="engine-head"><span className="engine-icon"><BrainCircuit size={19}/></span><span className="engine-state"><i/> Integration planned</span></div><h3>Splink CRM Linkage</h3><p>First processing engine planned from the existing deduplication repository.</p><div className="engine-meta"><span>Runtime <b>Python · DuckDB</b></span><span>Adapter <b>Pending</b></span></div><button className="text-link" onClick={() => navigate('models')}>View model registry <ArrowRight size={14}/></button></Card></div>
-    </>
+            {activityTrendError ? (
+              <div className="empty-state small-empty">
+                <CircleAlert size={20} />
+                <b>Activity trend unavailable</b>
+                <span>{activityTrendError}. Use refresh to retry.</span>
+              </div>
+            ) : activityTrendLoading && !activityTrend.length ? (
+              <div className="empty-state small-empty">
+                <RefreshCw size={20} />
+                <b>Loading activity trend…</b>
+                <span>Reading /api/activity/trend</span>
+              </div>
+            ) : activityTrend.length ? (
+              <ActivityTrendChart
+                points={activityTrend}
+                interval={activityRanges[trendRange].interval}
+              />
+            ) : (
+              <div className="empty-state small-empty">
+                <CircleAlert size={20} />
+                <b>No activity recorded</b>
+                <span>No processing activity in the selected period.</span>
+              </div>
+            )}
+            <div className="chart-foot">
+              <span>
+                <i className="legend-dot blue" /> Total processed{" "}
+                <b>
+                  {activityTrendMeta
+                    ? activityTrendMeta.total.toLocaleString()
+                    : "—"}
+                </b>
+              </span>
+              <span>
+                <i className="legend-dot pale" /> Average /{" "}
+                {activityRanges[trendRange].interval === "hour"
+                  ? "hour"
+                  : "day"}{" "}
+                <b>
+                  {activityTrendMeta
+                    ? activityTrendMeta.average.toLocaleString()
+                    : "—"}
+                </b>
+              </span>
+            </div>
+          </Card>
+          <Card className="distribution-card">
+            <div className="card-header">
+              <div>
+                <h3>Decision distribution</h3>
+                <p>
+                  {liveStats
+                    ? "Current prediction decision counts"
+                    : "Live prediction data required"}
+                </p>
+              </div>
+              <button
+                className="icon-button"
+                aria-label="Open evaluation"
+                onClick={() => navigate("analytics")}
+              >
+                <ArrowRight size={16} />
+              </button>
+            </div>
+            {distributionTotal > 0 ? (
+              <div className="donut-wrap">
+                <Donut segments={distribution} total={distributionTotal} />
+                <div className="donut-legend">
+                  <div>
+                    <i className="green" />
+                    <span>Matched</span>
+                    <b>{percentage(distribution[0])}</b>
+                  </div>
+                  <div>
+                    <i className="amber" />
+                    <span>Review</span>
+                    <b>{percentage(distribution[1])}</b>
+                  </div>
+                  <div>
+                    <i className="grey" />
+                    <span>Non-match</span>
+                    <b>{percentage(distribution[2])}</b>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="empty-state small-empty">
+                <SearchX size={20} />
+                <b>Distribution unavailable</b>
+                <span>
+                  Load prediction data from FastAPI to see decision counts.
+                </span>
+              </div>
+            )}
+            <div className="distribution-note">
+              <CircleAlert size={14} /> Counts reflect current predictions, not
+              independently validated model quality.
+            </div>
+          </Card>
+          <Card className="runs-card">
+            <div className="card-header">
+              <div>
+                <h3>Recent processing runs</h3>
+                <p>Backend job registry</p>
+              </div>
+              <button className="text-link" onClick={() => navigate("history")}>
+                View all <ArrowRight size={14} />
+              </button>
+            </div>
+            <div className="compact-run-list">
+              {runs.slice(0, 4).map((run) => (
+                <div className="compact-run" key={run.id}>
+                  <div className="run-symbol">
+                    <Workflow size={16} />
+                  </div>
+                  <div className="compact-run-main">
+                    <b>
+                      {run.id} <span>· {run.dataset}</span>
+                    </b>
+                    <small>{run.started}</small>
+                  </div>
+                  <StatusPill value={run.status} />
+                </div>
+              ))}
+              {runs.length === 0 && (
+                <div className="empty-state small-empty">
+                  <SearchX size={20} />
+                  <b>No processing runs</b>
+                  <span>The backend job registry has no recorded runs.</span>
+                </div>
+              )}
+            </div>
+          </Card>
+          <Card className="activity-card">
+            <div className="card-header">
+              <div>
+                <h3>Workspace activity</h3>
+                <p>Audit-backed events</p>
+              </div>
+            </div>
+            <div className="activity-list">
+              {activityFeed.length ? (
+                activityFeed.map((item, index) => {
+                  const Icon =
+                    item.icon ||
+                    (item.type === "review"
+                      ? ListChecks
+                      : item.type === "dataset"
+                        ? Table2
+                        : Workflow);
+                  const formattedTime = item.time
+                    ? new Date(item.time).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })
+                    : "—";
+                  return (
+                    <div className="activity-item" key={index}>
+                      <span className={`activity-symbol ${item.tone}`}>
+                        <Icon size={15} />
+                      </span>
+                      <div>
+                        <b>{item.title}</b>
+                        <p>{item.detail}</p>
+                      </div>
+                      <small>{formattedTime}</small>
+                    </div>
+                  );
+                })
+              ) : (
+                <div className="empty-state small-empty">
+                  <SearchX size={20} />
+                  <b>No activity events</b>
+                  <span>No audit events recorded yet.</span>
+                </div>
+              )}
+            </div>
+          </Card>
+        </div>
+        <div className="bottom-grid">
+          <Card className="quick-card">
+            <div className="card-header">
+              <div>
+                <h3>Quick actions</h3>
+                <p>Start a common data task</p>
+              </div>
+            </div>
+            <div className="quick-actions">
+              <button onClick={() => navigate("sources")}>
+                <span className="quick-icon blue">
+                  <CloudUpload size={18} />
+                </span>
+                <b>Import data</b>
+                <small>Upload a file or connect a source</small>
+                <ArrowRight size={16} />
+              </button>
+              <button onClick={() => navigate("processing")}>
+                <span className="quick-icon violet">
+                  <Play size={18} />
+                </span>
+                <b>New processing run</b>
+                <small>Configure and execute a pipeline</small>
+                <ArrowRight size={16} />
+              </button>
+              <button onClick={() => navigate("review")}>
+                <span className="quick-icon amber">
+                  <ListChecks size={18} />
+                </span>
+                <b>Review matches</b>
+                <small>Resolve uncertain record pairs</small>
+                <ArrowRight size={16} />
+              </button>
+            </div>
+          </Card>
+          <Card className="engine-card">
+            <div className="engine-head">
+              <span className="engine-icon">
+                <BrainCircuit size={19} />
+              </span>
+              <span className="engine-state">
+                <i /> Integration planned
+              </span>
+            </div>
+            <h3>Splink CRM Linkage</h3>
+            <p>
+              First processing engine planned from the existing deduplication
+              repository.
+            </p>
+            <div className="engine-meta">
+              <span>
+                Runtime <b>Python · DuckDB</b>
+              </span>
+              <span>
+                Adapter <b>Pending</b>
+              </span>
+            </div>
+            <button className="text-link" onClick={() => navigate("models")}>
+              View model registry <ArrowRight size={14} />
+            </button>
+          </Card>
+        </div>
+      </>
+    );
   }
 
   const renderSources = () => (
@@ -2243,12 +2578,15 @@ function App() {
           <div className="review-tabs">
             <button className={reviewTab==='queue'?'selected':''} onClick={()=>setReviewTab('queue')}>Pair queue <span>{reviewQueueTotal}</span></button>
             <button className={reviewTab==='history'?'selected':''} onClick={()=>setReviewTab('history')}>Reviewed history <span>{reviewHistoryTotal}</span></button>
+            <button className={reviewTab==='gold'?'selected':''} onClick={()=>setReviewTab('gold')}>Gold labels <span>{goldLabels.length}</span></button>
           </div>
           <div className="table-toolbar review-toolbar">
             <div className="search-field"><Search size={15}/><input value={reviewSearch} onChange={event=>setReviewSearch(event.target.value)} placeholder={reviewTab==='history'?'Search audit history...':'Search loaded record pairs...'}/></div>
             {reviewTab==='queue'
               ? <div className="select-wrap"><Filter size={14}/><select aria-label="Filter pairs by decision" value={reviewDecisionFilter} onChange={event=>setReviewDecisionFilter(event.target.value)}><option value="REVIEW">REVIEW</option><option value="MATCH">MATCH</option><option value="NON_MATCH">NON_MATCH</option></select></div>
-              : <span className="status-pill good"><i/>Audit live</span>}
+              : reviewTab==='gold'
+                ? <Button icon={RefreshCw} disabled={goldLabelsLoading} onClick={loadGoldLabels}>{goldLabelsLoading ? 'Loading…' : 'Refresh'}</Button>
+                : <span className="status-pill good"><i/>Audit live</span>}
           </div>
           {reviewTab === 'history' ? (
             <div className="pair-list">
@@ -2262,6 +2600,19 @@ function App() {
               ))}
               {!reviewHistoryError && !reviewHistoryLoading && reviewHistory.length === 0 && <div className="empty-state small-empty"><SearchX size={22}/><b>No audit decisions yet</b><span>Saved review decisions will appear here.</span></div>}
               {reviewHistoryLoading && <div className="empty-state small-empty"><span>Loading review history…</span></div>}
+            </div>
+          ) : reviewTab === 'gold' ? (
+            <div className="pair-list">
+              {goldLabelsError && <div className="empty-state small-empty"><b>Could not load gold labels</b><span>{goldLabelsError}</span><Button onClick={loadGoldLabels}>Retry</Button></div>}
+              {!goldLabelsError && goldLabels.map(item => (
+                <div className="pair-item" key={item.label_id}>
+                  <div className="pair-item-top"><b>{item.record_id_l}__{item.record_id_r}</b><StatusPill value={item.label}/></div>
+                  <p>{item.reason || 'No reason provided'}</p>
+                  <div className="pair-item-bottom"><small>{item.split === 'eval' ? 'Holdout (eval)' : 'Train'}</small><small>{item.reviewer || 'Unknown reviewer'} · {item.reviewed_at ? new Date(item.reviewed_at).toLocaleString() : 'Timestamp unavailable'}</small></div>
+                </div>
+              ))}
+              {!goldLabelsError && !goldLabelsLoading && goldLabels.length === 0 && <div className="empty-state small-empty"><SearchX size={22}/><b>No gold labels yet</b><span>Save a MATCH or NON_MATCH decision in the pair queue to create a gold label.</span></div>}
+              {goldLabelsLoading && <div className="empty-state small-empty"><span>Loading gold labels…</span></div>}
             </div>
           ) : (
             <div className="pair-list">
@@ -2300,7 +2651,8 @@ function App() {
             </div>
           )}
           <div className="review-list-footer">
-            <span>{reviewTab==='history' ? `${reviewHistory.length} of ${reviewHistoryTotal} audit decisions` : `${reviews.length} of ${reviewQueueTotal} loaded pairs`}</span>
+            <span>{reviewTab==='history' ? `${reviewHistory.length} of ${reviewHistoryTotal} audit decisions` : reviewTab==='gold' ? `${goldLabels.length} active gold labels` : `${reviews.length} of ${reviewQueueTotal} loaded pairs`}</span>
+            {reviewTab !== 'gold' && (
             <button
               disabled={reviewTab==='history'
                 ? reviewHistoryLoading || reviewHistory.length >= reviewHistoryTotal
@@ -2311,6 +2663,7 @@ function App() {
             >
               {reviewTab==='history' ? (reviewHistoryLoading ? 'Loading…' : 'Load more history') : (reviewQueueLoading ? 'Loading…' : 'Load more pairs')} <ChevronDown size={14}/>
             </button>
+            )}
           </div>
         </Card>
         <Card className="review-detail-card">
@@ -2345,6 +2698,13 @@ function App() {
                   <Field label="Reviewer name"><input value={reviewerName} onChange={event => setReviewerName(event.target.value)} autoComplete="name" /></Field>
                   <Field label="Decision reason"><input value={reviewReason} onChange={event => setReviewReason(event.target.value)} /></Field>
                 </div>
+                <Field label="Gold label split">
+                  <select value={goldSplitOverride} onChange={event => setGoldSplitOverride(event.target.value)}>
+                    <option value="auto">Auto (80/20 hash)</option>
+                    <option value="train">Train</option>
+                    <option value="eval">Eval / holdout</option>
+                  </select>
+                </Field>
                 <div className="decision-buttons">
                   <Button variant="success" icon={CheckCheck} disabled={reviewDecisionSaving || liveState !== 'live'} onClick={() => decideReview('MATCH')}>{reviewDecisionSaving ? 'Saving…' : 'Confirm match'}</Button>
                   <Button variant="danger" icon={X} disabled={reviewDecisionSaving || liveState !== 'live'} onClick={() => decideReview('NON_MATCH')}>Not a match</Button>
@@ -2370,15 +2730,15 @@ function App() {
         }
       />
       <div className="review-kpis">
-        <div><span className="kpi-dot blue"/><div><b>{clusterEntities.length.toLocaleString()}</b><small>Resolved entities (2+ member)</small></div></div>
-        <div><span className="kpi-dot mint"/><div><b>{clusterEntities.reduce((acc, cur) => acc + (Number(cur.member_count) || 0), 0)}</b><small>Total clustered records</small></div></div>
+        <div><span className="kpi-dot blue"/><div><b>{entitySummary.total_clusters.toLocaleString()}</b><small>Resolved entities (2+ member)</small></div></div>
+        <div><span className="kpi-dot mint"/><div><b>{entitySummary.total_entities.toLocaleString()}</b><small>Total entities (incl. singletons)</small></div></div>
         <div><span className="kpi-dot amber"/><div><b>{conflicts.length.toLocaleString()}</b><small>Documented conflicts</small></div></div>
       </div>
       <div className="review-workspace">
         <Card className="review-list-card">
           <div className="review-tabs">
             <button className={entityTab === 'clusters' ? 'selected' : ''} onClick={() => setEntityTab('clusters')}>
-              Resolved entities <span>{clusterEntities.length}</span>
+              Resolved entities <span>{entitySummary.total_clusters}</span>
             </button>
             <button className={entityTab === 'conflicts' ? 'selected' : ''} onClick={() => setEntityTab('conflicts')}>
               Conflicts <span>{conflicts.length}</span>
@@ -2428,17 +2788,18 @@ function App() {
                   </div>
                 </button>
               ))}
-              {entities.length > 0 && entities.filter(ent => (Number(ent.member_count) || 0) < 2).length > 0 && (
+              {entities.length > 0 && entitySummary.total_clusters > entities.length && (
                 <div className="empty-state small-empty">
                   <SearchX size={22}/>
-                  <b>Hanya menampilkan entity 2+ member</b>
+                  <b>Menampilkan {entities.length} dari {entitySummary.total_clusters} cluster (2+ member)</b>
+                  <span>Diurutkan dari cluster terbesar.</span>
                 </div>
               )}
               {entities.length === 0 && (
                 <div className="empty-state small-empty">
                   <SearchX size={22}/>
-                  <b>No entities found</b>
-                  <span>Supabase entity_map has no recorded entities.</span>
+                  <b>Belum ada entity dengan 2+ member</b>
+                  <span>Jalankan pipeline sampai tahap entity clustering untuk run ini.</span>
                 </div>
               )}
             </div>
@@ -2703,7 +3064,7 @@ function App() {
       />
       {activeVersion && <div className="info-banner"><BrainCircuit size={18}/><div><b>Active model</b><p>Version <code>{activeVersion}</code> · match threshold <b>{modelInfo.threshold_match}</b> · review threshold <b>{modelInfo.threshold_review}</b></p></div></div>}
       {!activeVersion && <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>No active model</b><p>Run a full pipeline first to create a model version before rolling back or retraining.</p></div></div>}
-      {retrainStatus === 'running' && <Card className="retrain-log-card"><div className="card-header"><div><h3>Retrain log</h3><p>Live output from the background pipeline</p></div><Terminal size={18} className="muted-icon"/></div><pre className="retrain-log-pre">{retrainLog || 'Waiting for output…'}</pre></Card>}
+      {retrainStatus === 'running' && <Card className="retrain-log-card"><div className="retrain-loading" role="status" aria-live="polite"><span className="loading-spinner" aria-hidden="true"/><span>Memuat proses retrain...</span></div></Card>}
       {modelVersions.length === 0
         ? <Card><div className="empty-state"><SearchX size={20}/><b>No model versions yet</b><span>Run the full pipeline to train your first model.</span></div></Card>
         : <>

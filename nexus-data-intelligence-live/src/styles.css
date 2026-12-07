@@ -1503,8 +1503,11 @@ body {
   .button:hover:not(:disabled), .button:active:not(:disabled) { transform: none; }
 }
 
-/* Live retrain log */
-.retrain-log-pre { margin: 0; padding: 10px 12px; max-height: 220px; overflow: auto; background: #101b2d; color: #cfe3fb; border-radius: 6px; font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+/* Live retrain loading */
+.retrain-log-card { padding: 20px; }
+.retrain-loading { display: flex; align-items: center; gap: 12px; color: var(--text-secondary); font-size: 14px; }
+.loading-spinner { width: 20px; height: 20px; border: 2px solid var(--border-secondary); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; flex: 0 0 auto; }
+@keyframes spin { to { transform: rotate(360deg); } }
 
 .version-row { display: flex; align-items: center; gap: 16px; font-family: 'DM Sans', sans-serif; }
 .version-row .version-value { font-family: 'DM Sans', sans-serif; font-weight: 700; color: var(--ink); font-size: 13px; min-width: 150px; }

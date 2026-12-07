@@ -1088,18 +1088,56 @@ def _get_redis_client():
 
 
 def _get_default_run_id() -> str | None:
-    """Baca run_id terbaru dari job registry; return None kalau belum ada."""
+    """
+    Run aktif = run terbaru yang benar-benar ada di data.
+    Prioritas: prediction terbaru di Supabase, lalu entity terbaru, lalu job registry.
+    """
+    try:
+        from api.db import get_supabase_connection
+
+        with get_supabase_connection() as conn:
+            with conn.cursor() as cur:
+                for table, ts_col in (
+                    ("public.predictions", "updated_at"),
+                    ("public.entity_map", "updated_at"),
+                ):
+                    try:
+                        cur.execute(
+                            f"""
+                            SELECT run_id::text
+                            FROM {table}
+                            WHERE run_id IS NOT NULL
+                            ORDER BY {ts_col} DESC NULLS LAST
+                            LIMIT 1
+                            """
+                        )
+                        row = cur.fetchone()
+                        if row and row[0]:
+                            return str(row[0])
+                    except Exception:
+                        conn.rollback()
+    except Exception:
+        pass
+
     try:
         registry_path = JOB_REGISTRY_PATH
         if not registry_path.exists():
             return None
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
-        datasets = registry.get("datasets", [])
-        if not datasets:
+        jobs = registry.get("jobs") or registry.get("datasets") or []
+        if not jobs:
             return None
-        # Ambil run terbaru (urutan ter akhir dalam daftar)
-        latest = datasets[-1]
-        return latest.get("run_id") or latest.get("id")
+        # job_registry.json: urutan terbaru dulu; fallback ke paling akhir.
+        ordered = sorted(
+            jobs,
+            key=lambda item: str(item.get("created_at") or item.get("started_at") or ""),
+            reverse=True,
+        )
+        latest = ordered[0] if ordered else None
+        if not latest:
+            return None
+        run_id = latest.get("run_id")
+        return str(run_id) if run_id else None
     except Exception:
         return None
 
@@ -1156,6 +1194,7 @@ def _fetch_predictions_page(decision=None, q=None, page=1, per_page=50, exclude_
     """
     from api.db import get_supabase_connection
 
+    run_id = run_id or _get_default_run_id()
     where = ["1=1"]
     params = []
     if decision:
@@ -1318,7 +1357,9 @@ def pair_detail(id1: str, id2: str, request: Request):
     """Get prediction evidence and original customer records."""
     require_api_key(request)
 
-    predictions = get_predictions()
+    predictions = _load_last_run_predictions()
+    if predictions is None:
+        predictions = get_predictions()
     customers = get_customers()
 
     if predictions is None:
@@ -1346,6 +1387,25 @@ def pair_detail(id1: str, id2: str, request: Request):
     )
 
     pair_rows = predictions[mask]
+
+    if pair_rows.empty:
+        # Fallback ke prediksi penuh bila pasangan tidak ada di run terakhir.
+        fallback = get_predictions()
+        if fallback is not None:
+            fallback_mask = (
+                (
+                    (fallback["record_id_l"] == id1) &
+                    (fallback["record_id_r"] == id2)
+                ) |
+                (
+                    (fallback["record_id_l"] == id2) &
+                    (fallback["record_id_r"] == id1)
+                )
+            )
+            fallback_rows = fallback[fallback_mask]
+            if not fallback_rows.empty:
+                predictions = fallback
+                pair_rows = fallback_rows
 
     if pair_rows.empty:
         raise HTTPException(
@@ -2420,7 +2480,12 @@ def get_activity_feed(request: Request, limit: int = Query(15, ge=1, le=50)):
 
 
 @app.get("/api/supabase/entities")
-def supabase_entities(request: Request, limit: int = Query(50, ge=1, le=200)):
+def supabase_entities(
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+    min_members: int = Query(1, ge=1),
+    run_id: str = Query(None),
+):
     """List resolved entities and their master customer representation."""
     require_api_key(request)
     try:
@@ -2428,8 +2493,27 @@ def supabase_entities(request: Request, limit: int = Query(50, ge=1, le=200)):
         with get_supabase_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET TRANSACTION READ ONLY")
+                active_run = run_id or _get_default_run_id()
+                if not active_run:
+                    cur.execute(
+                        """
+                        SELECT run_id::text FROM public.entity_map
+                        WHERE run_id IS NOT NULL
+                        ORDER BY updated_at DESC NULLS LAST
+                        LIMIT 1
+                        """
+                    )
+                    row = cur.fetchone()
+                    active_run = str(row[0]) if row and row[0] else None
+
+                where_sql = "1=1"
+                params: list = []
+                if active_run:
+                    where_sql = "em.run_id = %s"
+                    params.append(active_run)
+
                 cur.execute(
-                    """
+                    f"""
                     SELECT
                         em.entity_id,
                         em.master_record_id,
@@ -2441,19 +2525,66 @@ def supabase_entities(request: Request, limit: int = Query(50, ge=1, le=200)):
                         mc.email,
                         mc.phone_number,
                         mc.city,
-                        (SELECT COUNT(*) FROM public.entity_membership mem WHERE mem.entity_id = em.entity_id) as member_count
+                        (
+                            SELECT COUNT(*) FROM public.entity_membership mem
+                            WHERE mem.entity_id = em.entity_id
+                              AND (%s::uuid IS NULL OR mem.run_id = %s::uuid)
+                        ) as member_count
                     FROM public.entity_map em
-                    LEFT JOIN public.master_customer_current mc ON em.master_record_id = mc.source_record_id
-                    ORDER BY em.entity_id
+                    LEFT JOIN public.master_customer_current mc
+                        ON em.master_record_id = mc.source_record_id
+                       AND (%s::uuid IS NULL OR mc.run_id = %s::uuid)
+                    WHERE {where_sql}
+                      AND (
+                          SELECT COUNT(*) FROM public.entity_membership mem
+                          WHERE mem.entity_id = em.entity_id
+                            AND (%s::uuid IS NULL OR mem.run_id = %s::uuid)
+                      ) >= %s
+                    ORDER BY member_count DESC, em.entity_id
                     LIMIT %s
                     """,
-                    (limit,),
+                    [
+                        active_run, active_run,
+                        active_run, active_run,
+                        *params,
+                        active_run, active_run, min_members,
+                        limit,
+                    ],
                 )
                 columns = [
                     "entity_id", "master_record_id", "entity_status", "created_at", "updated_at",
                     "first_name", "last_name", "email", "phone_number", "city", "member_count"
                 ]
                 rows = cur.fetchall()
+
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*) FROM public.entity_map em WHERE {where_sql}
+                    """,
+                    params,
+                )
+                total_entities = int(cur.fetchone()[0])
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*) FROM public.entity_map em
+                    WHERE {where_sql}
+                      AND (
+                          SELECT COUNT(*) FROM public.entity_membership mem
+                          WHERE mem.entity_id = em.entity_id
+                            AND (%s::uuid IS NULL OR mem.run_id = %s::uuid)
+                      ) >= 2
+                    """,
+                    [*params, active_run, active_run],
+                )
+                total_clusters = int(cur.fetchone()[0])
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*) FROM public.entity_membership mem
+                    WHERE (%s::uuid IS NULL OR mem.run_id = %s::uuid)
+                    """,
+                    [active_run, active_run],
+                )
+                total_records = int(cur.fetchone()[0])
 
         records = []
         for r in rows:
@@ -2462,13 +2593,21 @@ def supabase_entities(request: Request, limit: int = Query(50, ge=1, le=200)):
             d["updated_at"] = d["updated_at"].isoformat() if d["updated_at"] else None
             records.append(d)
 
-        return JSONResponse({"entities": records, "total": len(records)})
+        return JSONResponse({
+            "entities": records,
+            "total": len(records),
+            "total_entities": total_entities,
+            "total_clusters": total_clusters,
+            "total_records": total_records,
+            "run_id": active_run,
+            "min_members": min_members,
+        })
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Failed to fetch entities: {type(exc).__name__}: {exc}")
 
 
 @app.get("/api/supabase/entities/{entity_id}/members")
-def supabase_entity_members(entity_id: str, request: Request):
+def supabase_entity_members(entity_id: str, request: Request, run_id: str = Query(None)):
     """List records associated with a specific resolved entity cluster."""
     require_api_key(request)
     try:
@@ -2476,6 +2615,19 @@ def supabase_entity_members(entity_id: str, request: Request):
         with get_supabase_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SET TRANSACTION READ ONLY")
+                active_run = run_id or _get_default_run_id()
+                if not active_run:
+                    cur.execute(
+                        """
+                        SELECT run_id::text FROM public.entity_map
+                        WHERE entity_id = %s AND run_id IS NOT NULL
+                        ORDER BY updated_at DESC NULLS LAST
+                        LIMIT 1
+                        """,
+                        (entity_id,),
+                    )
+                    row = cur.fetchone()
+                    active_run = str(row[0]) if row and row[0] else None
                 cur.execute(
                     """
                     SELECT
@@ -2495,9 +2647,10 @@ def supabase_entity_members(entity_id: str, request: Request):
                     FROM public.entity_membership mem
                     LEFT JOIN public.customers c ON mem.record_id = c.record_id
                     WHERE mem.entity_id = %s
+                      AND (%s::uuid IS NULL OR mem.run_id = %s::uuid)
                     ORDER BY mem.record_id
                     """,
-                    (entity_id,),
+                    (entity_id, active_run, active_run),
                 )
                 columns = [
                     "entity_id", "record_id", "membership_source", "created_at",
@@ -2809,11 +2962,8 @@ async def upload_dataset(
     return JSONResponse({"status": "uploaded", "dataset": dataset})
 
 
-def sync_predictions_to_supabase(predictions):
-    """
-    Upsert hasil run baru ke public.predictions (batch) agar API/antrean
-    langsung memakai hasil run terbaru.
-    """
+def sync_predictions_to_supabase(predictions, run_id=None):
+    """Upsert hasil run baru ke public.predictions untuk satu run_id."""
     required = {"record_id_l", "record_id_r", "decision"}
     if not required.issubset(predictions.columns):
         raise HTTPException(
@@ -2824,6 +2974,7 @@ def sync_predictions_to_supabase(predictions):
     from psycopg2.extras import execute_values
 
     model_version = read_model_version() or "splink-5.0.0"
+    run_id = run_id or str(uuid.uuid4())
     rows = []
     for row in predictions.to_dict(orient="records"):
         record_id_l = str(row["record_id_l"])
@@ -2836,6 +2987,7 @@ def sync_predictions_to_supabase(predictions):
             clean_pair_probability(row.get("match_probability")),
             str(row["decision"]),
             model_version,
+            run_id,
         ))
     if not rows:
         return 0
@@ -2843,26 +2995,13 @@ def sync_predictions_to_supabase(predictions):
     with get_supabase_connection() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS public.predictions (
-                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                        record_id_l TEXT NOT NULL,
-                        record_id_r TEXT NOT NULL,
-                        match_probability DOUBLE PRECISION,
-                        decision TEXT NOT NULL CHECK (decision IN ('MATCH','NON_MATCH','REVIEW')),
-                        model_version TEXT,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                        UNIQUE (record_id_l, record_id_r)
-                    )
-                """)
                 execute_values(
                     cur,
                     """
                     INSERT INTO public.predictions
-                        (record_id_l, record_id_r, match_probability, decision, model_version)
+                        (record_id_l, record_id_r, match_probability, decision, model_version, run_id)
                     VALUES %s
-                    ON CONFLICT (record_id_l, record_id_r) DO UPDATE
+                    ON CONFLICT (run_id, record_id_l, record_id_r) DO UPDATE
                     SET match_probability = EXCLUDED.match_probability,
                         decision = EXCLUDED.decision,
                         model_version = EXCLUDED.model_version,
@@ -3067,6 +3206,7 @@ def create_job(request: Request, data: dict):
             "runtime_seconds": duration,
         }
 
+        run_id = str(uuid.uuid4())
         job_output = write_job_output(pred_df, job_id, destination)
         PREDICTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
         pred_df.to_parquet(PREDICTIONS_PATH, index=False)
@@ -3077,7 +3217,7 @@ def create_job(request: Request, data: dict):
         _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns
         _predictions_source = "parquet"
         try:
-            sync_predictions_to_supabase(pred_df)
+            sync_predictions_to_supabase(pred_df, run_id=run_id)
         except Exception as exc:
             logger.warning("Could not sync new run predictions to Supabase: %s", exc)
 
@@ -3091,6 +3231,7 @@ def create_job(request: Request, data: dict):
         completed_at = datetime.now(timezone.utc).isoformat()
         job_record = {
             "id": job_id,
+            "run_id": run_id,
             "run_name": data.get("run_name") or f"{dataset.get('name', dataset_id)} {completed_at[:10]}",
             "dataset_id": dataset_id,
             "dataset_name": dataset.get("name", dataset_id),
@@ -3478,27 +3619,102 @@ def health():
     }
 
 
+# Load job registry once at module import for stats endpoint.
+import json as _json
+_JOB_REGISTRY_PATH = str(PROJECT_ROOT / "data" / "job_registry.json")
+_LAST_JOB_PAIRS = 0
+_LAST_JOB_RECORDS = 0
+_LAST_JOB_OUTPUT = None
+try:
+    if __import__("os").path.exists(_JOB_REGISTRY_PATH):
+        _REGISTRY = _json.load(open(_JOB_REGISTRY_PATH, encoding="utf-8"))
+        _JOBS = _REGISTRY.get("jobs", [])
+        # Daftar jobs sudah berurutan dari terbaru ke lama, jadi ambil yang pertama Completed
+        for job in _JOBS:
+            if job.get("status") == "Completed":
+                _LAST_JOB_PAIRS = job.get("pairs_scored", 0) or 0
+                _LAST_JOB_RECORDS = job.get("records_count", 0) or 0
+                _LAST_JOB_OUTPUT = job.get("output_file")
+                break
+except Exception:
+    _REGISTRY = None
+    _JOBS = []
+
+
+def _latest_completed_job():
+    """Baca job Completed terbaru langsung dari registry (selalu segar)."""
+    try:
+        if _JOB_REGISTRY_PATH and __import__("os").path.exists(_JOB_REGISTRY_PATH):
+            registry = json.loads(open(_JOB_REGISTRY_PATH, encoding="utf-8").read())
+            for job in registry.get("jobs", []):
+                if job.get("status") == "Completed":
+                    return job
+    except Exception:
+        pass
+    return None
+
+
+def _load_last_run_predictions():
+    """Muat hasil prediksi dari output run pipeline terakhir."""
+    job = _latest_completed_job()
+    output_file = job.get("output_file") if job else None
+    if not output_file:
+        output_file = _LAST_JOB_OUTPUT
+    if not output_file:
+        return None
+    path = OUTPUT_DIR / output_file
+    if not path.exists():
+        return None
+    try:
+        return pd.read_parquet(path)
+    except Exception:
+        return None
+
+
 @app.get("/api/stats")
 def stats():
-    df = get_predictions()
+    # Overview selalu memakai hasil run pipeline terakhir.
+    job = _latest_completed_job()
+    last_pairs = (job.get("pairs_scored", 0) or 0) if job else _LAST_JOB_PAIRS
+    last_records = (job.get("records_count", 0) or 0) if job else _LAST_JOB_RECORDS
+
+    df = _load_last_run_predictions()
+    if df is None:
+        df = get_predictions()
     if df is None:
         return JSONResponse({
-            "total_pairs": 0,
+            "total_pairs": last_pairs,
             "matches": 0,
             "review": 0,
             "non_matches": 0,
             "avg_probability": 0.0,
-            "timestamp": pd.Timestamp.now("UTC").isoformat()
+            "timestamp": pd.Timestamp.now("UTC").isoformat(),
+            "last_run_pairs_scored": last_pairs,
+            "last_run_records": last_records,
         })
-    
+
+    review_df = df[df["decision"] == "REVIEW"]
+    review_count = int(len(review_df))
+    try:
+        reviewed_keys = get_reviewed_pair_keys()
+        if reviewed_keys:
+            review_count = int(sum(
+                _gold_pair_key(l, r) not in reviewed_keys
+                for l, r in zip(review_df["record_id_l"], review_df["record_id_r"])
+            ))
+    except Exception:
+        pass
+
     avg_probability = df["match_probability"].mean()
     return JSONResponse({
         "total_pairs": len(df),
         "matches": int(len(df[df["decision"] == "MATCH"])),
-        "review": int(len(df[df["decision"] == "REVIEW"])),
+        "review": review_count,
         "non_matches": int(len(df[df["decision"] == "NON_MATCH"])),
         "avg_probability": float(avg_probability) if pd.notna(avg_probability) else 0.0,
-        "timestamp": pd.Timestamp.now("UTC").isoformat()
+        "timestamp": pd.Timestamp.now("UTC").isoformat(),
+        "last_run_pairs_scored": last_pairs,
+        "last_run_records": last_records,
     })
 
 
@@ -3834,25 +4050,30 @@ def list_predictions(
     decision = decision.upper() if isinstance(decision, str) else None
     q = q.strip() if isinstance(q, str) else None
 
-    try:
-        result = _fetch_predictions_page(
-            decision=decision, q=q, page=page, per_page=per_page, run_id=run_id
-        )
-        if result is not None:
-            return JSONResponse({
-                "pairs": result["rows"],
-                "total": result["total"],
-                "page": page,
-                "per_page": per_page,
-                "source": "supabase",
-                "run_id": run_id or result.get("run_id"),
-            })
-    except Exception as exc:
-        logger.warning("Paginated predictions query failed, using in-memory data: %s", exc)
-
-    df = get_predictions(run_id=run_id)
+    # Ikuti hasil run pipeline terakhir agar daftar prediksi tidak memakai arsip.
+    df = _load_last_run_predictions()
+    source = "last_run"
     if df is None:
-        raise HTTPException(status_code=404, detail="No predictions found")
+        try:
+            result = _fetch_predictions_page(
+                decision=decision, q=q, page=page, per_page=per_page, run_id=run_id
+            )
+            if result is not None:
+                return JSONResponse({
+                    "pairs": result["rows"],
+                    "total": result["total"],
+                    "page": page,
+                    "per_page": per_page,
+                    "source": "supabase",
+                    "run_id": run_id or result.get("run_id"),
+                })
+        except Exception as exc:
+            logger.warning("Paginated predictions query failed, using in-memory data: %s", exc)
+
+        df = get_predictions(run_id=run_id)
+        if df is None:
+            raise HTTPException(status_code=404, detail="No predictions found")
+        source = _predictions_source or "unavailable"
 
     if decision:
         df = df[df["decision"].astype(str).str.upper() == decision]
@@ -3876,8 +4097,8 @@ def list_predictions(
         "total": total,
         "page": page,
         "per_page": per_page,
-        "source": _predictions_source or "unavailable",
-        "run_id": run_id or _predictions_source,
+        "source": source,
+        "run_id": run_id,
     })
 
 
@@ -3988,37 +4209,42 @@ def pairs(
     require_api_key(request)
     wanted = status.upper() if isinstance(status, str) else None
 
-    try:
-        result = _fetch_predictions_page(
-            decision=wanted,
-            page=page,
-            per_page=per_page,
-            exclude_reviewed=(wanted == "REVIEW"),
-            run_id=run_id,
-        )
-        if result is not None:
-            return JSONResponse({
-                "pairs": [
-                    {
-                        "record_id_l": row["record_id_l"],
-                        "record_id_r": row["record_id_r"],
-                        "match_probability": row["match_probability"],
-                        "decision": row["decision"],
-                    }
-                    for row in result["rows"]
-                ],
-                "total": result["total"],
-                "page": page,
-                "per_page": per_page,
-                "source": "supabase",
-                "run_id": run_id,
-            })
-    except Exception as exc:
-        logger.warning("Paginated pairs query failed, using in-memory data: %s", exc)
-
-    df = get_predictions(run_id=run_id)
+    # Review queue mengikuti hasil run pipeline terakhir, bukan arsip parquet/Supabase.
+    df = _load_last_run_predictions()
+    source = "last_run"
     if df is None:
-        raise HTTPException(status_code=404, detail="No predictions found")
+        try:
+            result = _fetch_predictions_page(
+                decision=wanted,
+                page=page,
+                per_page=per_page,
+                exclude_reviewed=(wanted == "REVIEW"),
+                run_id=run_id,
+            )
+            if result is not None:
+                return JSONResponse({
+                    "pairs": [
+                        {
+                            "record_id_l": row["record_id_l"],
+                            "record_id_r": row["record_id_r"],
+                            "match_probability": row["match_probability"],
+                            "decision": row["decision"],
+                        }
+                        for row in result["rows"]
+                    ],
+                    "total": result["total"],
+                    "page": page,
+                    "per_page": per_page,
+                    "source": "supabase",
+                    "run_id": run_id,
+                })
+        except Exception as exc:
+            logger.warning("Paginated pairs query failed, using in-memory data: %s", exc)
+
+        df = get_predictions(run_id=run_id)
+        if df is None:
+            raise HTTPException(status_code=404, detail="No predictions found")
+        source = _predictions_source or "unavailable"
 
     reviewed_keys = get_reviewed_pair_keys()
     if wanted:
@@ -4039,7 +4265,7 @@ def pairs(
         "total": total,
         "page": page,
         "per_page": per_page,
-        "source": _predictions_source or "unavailable",
+        "source": source,
         "run_id": run_id,
     })
 

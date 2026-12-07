@@ -1509,9 +1509,13 @@ def test_nexus_csv_upload_rejects_unknown_mapping_target(monkeypatch, tmp_path):
 
 
 def test_nexus_stats_empty_predictions_are_json_serializable(monkeypatch):
+    monkeypatch.setattr(nexus_api, "_load_last_run_predictions", lambda: None)
+    monkeypatch.setattr(nexus_api, "_latest_completed_job", lambda: None)
+    monkeypatch.setattr(nexus_api, "_LAST_JOB_PAIRS", 0)
+    monkeypatch.setattr(nexus_api, "_LAST_JOB_RECORDS", 0)
     monkeypatch.setattr(
-        nexus_api, "_predictions_df",
-        pd.DataFrame({"decision": [], "match_probability": []}),
+        nexus_api, "get_predictions",
+        lambda: pd.DataFrame({"decision": [], "match_probability": []}),
     )
     payload = json.loads(nexus_api.stats().body)
     assert payload["total_pairs"] == 0

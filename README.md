@@ -188,6 +188,13 @@ perilaku model. Angka precision/recall pada `docs/reports/final_eval_report.md` 
 `outputs/threshold_report.md` tidak boleh dipakai sebagai performa model aktif; lihat
 bagian "Kenapa angka dokumen lain berbeda".
 
+## Dokumentasi
+
+- `docs/README.md` — indeks dokumentasi dan aturan membaca hasil.
+- `docs/dashboard/README.md` — arsitektur dashboard, endpoint, status data, batasan.
+- `docs/experiments/threshold_035_vs_084.md` — eksperimen utama threshold.
+- `docs/stakeholders/ringkasan_threshold.md` — narasi pemangku kepentingan.
+
 ## Struktur utama
 
 ```text

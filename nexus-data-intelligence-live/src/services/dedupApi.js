@@ -32,9 +32,7 @@ async function apiRequest(path, options = {}) {
 
 export const dedupApi = {
   getHealth: () => apiRequest("/health"),
-
   getStats: () => apiRequest("/api/stats"),
-
   getModelInfo: () => apiRequest("/api/model/info"),
 
   getPredictions: ({ decision, q, page = 1, perPage = 50 } = {}) => {
