@@ -103,16 +103,20 @@ def rule_coverage(df: pd.DataFrame, truth: pd.DataFrame) -> pd.DataFrame:
     for name, cols in load_benchmark_rules():
         pairs = con.execute(pairs_sql(cols)).fetchdf()
         con.register("pairs_temp", pairs)
-        kept = con.execute(
-            """
-            SELECT COUNT(*) FROM truth t
-            WHERE EXISTS (
-                SELECT 1 FROM pairs_temp p
-                WHERE p.record_id_l = t.record_id_l AND p.record_id_r = t.record_id_r
-            )
-            """
-        ).fetchone()[0]
-        con.unregister("pairs_temp")
+        try:
+            kept = con.execute(
+                """
+                SELECT COUNT(*) FROM truth t
+                WHERE EXISTS (
+                    SELECT 1 FROM pairs_temp p
+                    WHERE p.record_id_l = t.record_id_l AND p.record_id_r = t.record_id_r
+                )
+                """
+            ).fetchone()[0]
+            # DuckDB must fully finish the query before unregistering its relation.
+            con.execute("SELECT 1").fetchone()
+        finally:
+            con.unregister("pairs_temp")
         rows.append(
             {
                 "rule": name,

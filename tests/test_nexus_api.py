@@ -41,6 +41,38 @@ def test_nexus_health_contract():
     assert health["status"] == "healthy"
 
 
+def test_data_quality_reads_shape_from_profiling_summary(monkeypatch, tmp_path):
+    output_dir = tmp_path / "outputs"
+    output_dir.mkdir()
+    (output_dir / "profiling_summary.json").write_text(
+        json.dumps({"shape": {"rows": 12, "columns": 4}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(nexus_api, "OUTPUT_DIR", output_dir)
+
+    body = json.loads(nexus_api.data_quality(authorized_request()).body)
+
+    assert body["summary"]["rows"] == 12
+    assert body["summary"]["columns"] == 4
+    assert body["status"] == "ok"
+
+
+def test_pipeline_health_marks_dead_retrain_as_stale(monkeypatch, tmp_path):
+    output_dir = tmp_path / "outputs"
+    output_dir.mkdir()
+    (output_dir / "retrain_status.json").write_text(
+        json.dumps({"status": "running", "pid": 999999, "started_at": "2026-01-01T00:00:00+00:00"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nexus_api, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(nexus_api, "PREDICTIONS_PATH", output_dir / "splink_predictions.parquet")
+    monkeypatch.setattr(nexus_api, "_latest_completed_job", lambda: None)
+
+    body = json.loads(nexus_api.pipeline_health(authorized_request()).body)
+
+    assert body["retrain"]["status"] == "stale"
+    assert body["last_error"] == "Retrain status is stale; recorded process is not running."
+
+
 def test_nexus_pair_detail_contract(monkeypatch):
     import pandas as pd
 
@@ -878,6 +910,20 @@ def test_nexus_jobs_list_contract():
     body = json.loads(jobs.body)
     assert "jobs" in body
     assert "total" in body
+
+
+def test_entity_rows_from_predictions_groups_transitive_matches_and_ignores_non_matches():
+    predictions = pd.DataFrame([
+        {"record_id_l": "a", "record_id_r": "b", "decision": "MATCH"},
+        {"record_id_l": "b", "record_id_r": "c", "decision": "MATCH"},
+        {"record_id_l": "x", "record_id_r": "y", "decision": "NON_MATCH"},
+    ])
+
+    entities, memberships = nexus_api.entity_rows_from_predictions(predictions, "run-1")
+
+    assert len(entities) == 1
+    assert entities[0][1:] == ("a", "ACTIVE", "run-1")
+    assert {row[1] for row in memberships} == {"a", "b", "c"}
 
 
 def test_nexus_create_job_requires_dataset_id():
