@@ -1,4 +1,4 @@
-# DESIGN.md
+﻿# DESIGN.md
 # CRM Entity Resolution System
 
 ## 1. Architecture Principle
@@ -419,3 +419,80 @@ However, do not prematurely introduce distributed infrastructure
 without evidence that it is required.
 
 Use measurement to determine when scaling architecture is necessary.
+
+---
+
+# 19. UI Theme (Nexus Data Intelligence)
+
+Tema UI mengikuti variabel asli di `nexus-data-intelligence-live/src/styles.css`.
+Nama variabel jangan diubah. Nilai tema diatur lewat variabel ini.
+
+## Variabel asli (sumber utama)
+
+### Light (`:root`)
+- `--background-primary`: `#f4f6fa` (kanvas halaman)
+- `--background-secondary`: `#ffffff` (kartu/panel)
+- `--background-tertiary`: `#f8fafc` (permukaan lembut)
+- `--ink`: `#1d2b40`
+- `--text-primary`: `var(--ink)`
+- `--text-secondary`: `#52637a`
+- `--text-muted`: `#5b6b80`
+- `--border-primary`: `#e8edf3`
+- `--border-secondary`: `#dce5f1`
+- `--input-background`: `#ffffff`
+- `--input-border`: `#cbd5e1`
+- `--accent`: `#2563eb`
+- `--accent-strong`: `#2563eb`
+- `--blue-soft`: `#edf3ff`
+- `--mint`: `#32a789`
+- `--amber`: `#d89d3d`
+- `--red`: `#cc696e`
+- `--shadow`: `0 1px 2px rgba(20, 38, 62, .05)`
+
+### Sidebar (light)
+- `--sidebar-bg`: `#eef3f8`
+- `--sidebar-border`: `#d3deeb`
+- `--sidebar-text`: `#1d2b40`
+- `--sidebar-muted`: `#60748b`
+- `--sidebar-hover`: `#e0eaf5`
+- `--sidebar-active`: `#d2e2f5`
+- `--sidebar-active-2`: `#bfd7f2`
+- `--sidebar-accent`: `#2563eb`
+
+### Dark (`.dark-theme`)
+- `--background-primary`: `#111e30`
+- `--background-secondary`: `#19283b`
+- `--background-tertiary`: `#1d2e43`
+- `--ink`: `#e4ebf4`
+- `--text-primary`: `var(--ink)`
+- `--text-secondary`: `#b8c5d6`
+- `--text-muted`: `#94a5ba`
+- `--border-primary`: `#2b3b50`
+- `--border-secondary`: `#34465d`
+- `--input-background`: `#1c2d42`
+- `--input-border`: `#34465d`
+- `--accent`: `#60a5fa`
+- `--accent-strong`: `#2563eb`
+- `--shadow`: `0 4px 18px rgba(0,0,0,.12)`
+
+### Sidebar (dark)
+- `--sidebar-bg`: `#172a43`
+- `--sidebar-border`: `#29415f`
+- `--sidebar-text`: `#d9e7f7`
+- `--sidebar-muted`: `#91a7c0`
+- `--sidebar-hover`: `#213d60`
+- `--sidebar-active`: `#2d5d91`
+- `--sidebar-active-2`: `#1f4b7a`
+- `--sidebar-accent`: `#8fc0ff`
+
+## Aturan pakai komponen
+
+- Font utama: `DM Sans` (sudah dipakai aplikasi).
+- Gunakan token di atas untuk warna teks, latar, border, aksen. Jangan hardcode warna baru bila token sudah ada.
+- Kontras: teks utama/muted harus tetap terbaca di light dan dark.
+- Sidebar: state aktif pakai `--sidebar-active`/`--sidebar-active-2`, garis aksen `--sidebar-accent`.
+- Tombol utama: `--accent`/`--accent-strong`; teks tombol utama putih.
+- Status: matched = hijau (`--mint`), review = kuning (`--amber`), non-match = abu netral.
+- Chart/legend: warna mengikuti token status; hover menyorot satu kategori, kategori lain diredup.
+- Checkbox pilihan kolom: input asli tetap ada untuk aksesibilitas; tampilan visual boleh animasi ringan, tapi status centang harus jelas.
+- Jangan menambah dependensi untuk tema/komponen.
