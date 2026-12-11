@@ -78,9 +78,12 @@ const cx = (...values) => values.filter(Boolean).join(' ')
 
 function StatusPill({ value }) {
   const state = String(value || '').toLowerCase()
-  const type = state.includes('complete') || state === 'validated' || state === 'connected' || state === 'active' || state === 'match' ? 'good'
-    : state.includes('review') || state.includes('mapping') || state === 'draft' || state.includes('pending') || state === 'planned' ? 'warning'
-    : state.includes('fail') || state.includes('error') || state === 'disconnected' ? 'bad' : 'neutral'
+  const type = state === 'healthy' || state === 'ok' || state === 'available' || state === 'evaluated' || state === 'enabled' ? 'good'
+    : state.includes('complete') || state === 'validated' || state === 'connected' || state === 'active' || state === 'match' ? 'good'
+    : state.includes('review') || state.includes('mapping') || state === 'draft' || state.includes('pending') || state === 'planned' || state === 'warning' || state === 'stale' || state === 'success' ? 'warning'
+    : state.includes('fail') || state.includes('error') || state === 'disconnected' || state === 'missing' || state === 'unknown' || state === 'invalid' || state === 'disabled' ? 'bad'
+    : state === 'rebuilt' || state === 'ingested' || state === 'uploaded' || state === 'saved' ? 'good'
+    : state === 'duplicate' || state === 'not_run' ? 'warning' : 'neutral'
   return <span className={`status-pill ${type}`}><i />{value}</span>
 }
 
@@ -2325,16 +2328,6 @@ const loadLive = async () => {
           tone="amber"
         />
       </div>
-      <div className="alert-stack">
-        <AlertBanner tone="success" title="Validated">
-          {`${datasets.filter((row) => row.status === 'Validated').length} dataset siap dipakai.`}
-        </AlertBanner>
-        <AlertBanner tone={datasets.filter((row) => row.status !== 'Validated').length > 0 ? 'warning' : 'success'} title="Needs attention">
-          {datasets.filter((row) => row.status !== 'Validated').length > 0
-            ? `${datasets.filter((row) => row.status !== 'Validated').length} dataset perlu dicek (mapping/validasi).`
-            : 'Semua dataset sudah tervalidasi.'}
-        </AlertBanner>
-      </div>
       <Card className="table-card">
         <div className="table-toolbar">
           <div className="search-field">
@@ -2824,24 +2817,6 @@ const loadLive = async () => {
         <div><span>Queue share</span><b>{liveStats ? `${Math.round(liveStats.review / Math.max(liveStats.total_pairs,1) * 100)}%` : '—'}</b></div>
         <div className="progress-track"><span style={{width:liveStats ? `${Math.round(liveStats.review / Math.max(liveStats.total_pairs,1) * 100)}%` : '0%'}}/></div>
       </div>
-      <div className="alert-stack">
-        <AlertBanner tone={(liveStats?.review || 0) > 0 ? 'warning' : 'success'} title="Awaiting review">
-          {liveStats ? `${liveStats.review.toLocaleString()} pasang menunggu keputusan.` : 'Data review belum tersedia.'}
-        </AlertBanner>
-        <AlertBanner tone="info" title="Reviewed today (audit)">
-          {reviewSummary ? `${reviewSummary.reviewed_today.toLocaleString()} keputusan hari ini.` : 'Audit hari ini belum tersedia.'}
-        </AlertBanner>
-        <AlertBanner tone={reviewSummary?.agreement_rate != null && reviewSummary.agreement_rate >= 0.8 ? 'success' : 'info'} title="Agreement rate">
-          {reviewSummary?.agreement_rate !== null && reviewSummary?.agreement_rate !== undefined
-            ? `${(reviewSummary.agreement_rate * 100).toFixed(1)}% kesepakatan audit.`
-            : 'Agreement rate belum tersedia.'}
-        </AlertBanner>
-        <AlertBanner tone={selectedPair ? 'info' : 'warning'} title="Pair inspection">
-          {selectedPair
-            ? `Memeriksa ${selectedPair.left?.id || selectedPair.id} vs ${selectedPair.right?.id || '?'}.`
-            : 'Pilih pasangan untuk melihat detail perbandingan.'}
-        </AlertBanner>
-      </div>
       <div className="review-workspace">
         <Card className="review-list-card">
           <div className="review-tabs">
@@ -3002,16 +2977,6 @@ const loadLive = async () => {
         <div><span className="kpi-dot blue"/><div><b>{entitySummary.total_clusters.toLocaleString()}</b><small>Resolved entities (2+ member)</small></div></div>
         <div><span className="kpi-dot mint"/><div><b>{entitySummary.total_entities.toLocaleString()}</b><small>Total entities (incl. singletons)</small></div></div>
         <div><span className="kpi-dot amber"/><div><b>{conflicts.length.toLocaleString()}</b><small>Documented conflicts</small></div></div>
-      </div>
-      <div className="alert-stack">
-        <AlertBanner tone="success" title="Resolved">
-          {`${entitySummary.total_clusters.toLocaleString()} entitas sudah terbentuk (2+ anggota).`}
-        </AlertBanner>
-        <AlertBanner tone={conflicts.length > 0 ? 'warning' : 'success'} title="Document conflicts">
-          {conflicts.length > 0
-            ? `${conflicts.length.toLocaleString()} konflik perlu ditinjau.`
-            : 'Tidak ada konflik tercatat.'}
-        </AlertBanner>
       </div>
       <div className="review-workspace">
         <Card className="review-list-card">
@@ -3237,16 +3202,6 @@ const loadLive = async () => {
           tone="amber"
         />
       </div>
-      <div className="alert-stack">
-        <AlertBanner tone="success" title="Successful">
-          {`${runs.filter(run => ['completed', 'success', 'succeeded'].includes(String(run.status).toLowerCase())).length} run berhasil (halaman ini).`}
-        </AlertBanner>
-        <AlertBanner tone={runs.filter(run => ['failed', 'error', 'cancelled'].includes(String(run.status).toLowerCase())).length > 0 ? 'warning' : 'success'} title="Need attention">
-          {runs.filter(run => ['failed', 'error', 'cancelled'].includes(String(run.status).toLowerCase())).length > 0
-            ? `${runs.filter(run => ['failed', 'error', 'cancelled'].includes(String(run.status).toLowerCase())).length} run gagal/batal perlu dicek.`
-            : 'Tidak ada run yang perlu perhatian.'}
-        </AlertBanner>
-      </div>
       <Card className="table-card">
         <div className="table-toolbar">
           <div className="table-heading">
@@ -3370,6 +3325,7 @@ const loadLive = async () => {
                 {
                   key: "version",
                   label: "Version",
+                  className: "model-col-version",
                   render: (version) => (
                     <span className="model-version-number">{version.version}</span>
                   ),
@@ -3377,6 +3333,7 @@ const loadLive = async () => {
                 {
                   key: "complete",
                   label: "Build status",
+                  className: "center",
                   render: (version) => (
                     <StatusPill value={version.complete ? "Complete" : "Incomplete"} />
                   ),
@@ -3384,12 +3341,14 @@ const loadLive = async () => {
                 {
                   key: "created_at",
                   label: "Created",
+                  className: "model-col-created",
                   render: (version) =>
                     new Date(version.created_at || 0).toLocaleString("id-ID"),
                 },
                 {
                   key: "scope",
                   label: "Scope",
+                  className: "center",
                   render: (version) => version.scope === "full" ? "Full" : "Sample",
                 },
                 {
@@ -3397,11 +3356,12 @@ const loadLive = async () => {
                   label: "Pairs scored",
                   className: "numeric",
                   render: (version) =>
-                    version.pairs_scored ? version.pairs_scored.toLocaleString() : "—",
+                    version.pairs_scored ? version.pairs_scored.toLocaleString() : "?",
                 },
                 {
                   key: "action",
                   label: "Action",
+                  className: "center model-col-action",
                   render: (version) =>
                     version.version === activeVersion ? (
                       <span className="status-pill good">Current</span>
@@ -3413,13 +3373,9 @@ const loadLive = async () => {
                             await dedupApi.rollbackModel(version.version)
                             flash(`Rolled back to ${version.version}.`)
                             loadModelData()
-                          } catch (e) {
-                            flash(`Rollback failed: ${e.message || e}`)
-                          }
+                          } catch (e) { flash(`Rollback failed: ${e.message || e}`) }
                         }}
-                      >
-                        Roll back
-                      </button>
+                      >Rollback</button>
                     ),
                 },
               ]}
