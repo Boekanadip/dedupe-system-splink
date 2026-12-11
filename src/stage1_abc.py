@@ -137,9 +137,15 @@ def load_data(include_disputed: bool) -> tuple[pd.DataFrame, pd.DataFrame, dict]
     fields = ("email_std", "phone_std", "dob_std", "first_name_std", "last_name_std", "city_std")
     # Baca gamma kolom secara dinamis dari skema parquet (berubah tiap versi model).
     import pyarrow.parquet as pq
-    gamma_cols = [c for c in pq.read_schema(pred_path).names if c.startswith("gamma_")]
-    columns = ["record_id_l", "record_id_r", "match_probability", "match_weight", *gamma_cols]
-    columns += [f"{field}_{side}" for field in fields for side in ("l", "r")]
+    schema_names = set(pq.read_schema(pred_path).names)
+    gamma_cols = [c for c in schema_names if c.startswith("gamma_")]
+    base_cols = ["record_id_l", "record_id_r", "match_probability", "match_weight"]
+    optional_cols = [*gamma_cols]
+    optional_cols += [f"{field}_{side}" for field in fields for side in ("l", "r")]
+    columns = [c for c in base_cols if c in schema_names] + [c for c in optional_cols if c in schema_names]
+    missing_base = [c for c in base_cols if c not in schema_names]
+    if missing_base:
+        raise ValueError(f"Predictions lack required fields: {missing_base}")
     predictions = pd.read_parquet(pred_path, columns=columns)
     if sha256_of(GOLD_PATH) != gold_sha256 or sha256_of(pred_path) != predictions_sha256:
         raise ValueError("Gold labels or predictions changed while reading; rerun with one snapshot")
@@ -150,13 +156,20 @@ def load_data(include_disputed: bool) -> tuple[pd.DataFrame, pd.DataFrame, dict]
     scored = merged[merged["_merge"] == "both"].drop(columns="_merge")
     for name, field in (("agree_email", "email_std"), ("agree_phone", "phone_std"),
                         ("agree_dob", "dob_std"), ("agree_city", "city_std")):
-        left, right = scored[f"{field}_l"], scored[f"{field}_r"]
-        scored[name] = left.notna() & right.notna() & left.eq(right)
+        lcol, rcol = f"{field}_l", f"{field}_r"
+        if lcol in scored.columns and rcol in scored.columns:
+            left, right = scored[lcol], scored[rcol]
+            scored[name] = left.notna() & right.notna() & left.eq(right)
+        else:
+            scored[name] = False
     names = ("first_name_std", "last_name_std")
-    scored["agree_name"] = pd.Series(True, index=scored.index)
-    for field in names:
-        left, right = scored[f"{field}_l"], scored[f"{field}_r"]
-        scored["agree_name"] &= left.notna() & right.notna() & left.eq(right)
+    if all(f"{field}_{s}" in scored.columns for field in names for s in ("l", "r")):
+        scored["agree_name"] = pd.Series(True, index=scored.index)
+        for field in names:
+            left, right = scored[f"{field}_l"], scored[f"{field}_r"]
+            scored["agree_name"] &= left.notna() & right.notna() & left.eq(right)
+    else:
+        scored["agree_name"] = False
     if not include_disputed:
         # Pasangan disputed sudah dikeluarkan dari `scored`, jadi jangan dihitung
         # lagi sebagai "unscored" — itu menggandakan total (gold != scored+unscored+disputed).

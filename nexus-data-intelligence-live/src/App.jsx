@@ -50,11 +50,6 @@ const pageMeta = {
 const initialDatasets = []
 const initialRuns = []
 const reviewSeed = []
-const modelSeed = [
-  { id: 'MDL-0001', name: 'Splink CRM Linkage', family: 'Probabilistic record linkage', version: 'Repository integration', runtime: 'Python · DuckDB', status: 'Adapter pending', description: 'First planned engine integration based on the dedupe-system-splink repository.' },
-  { id: 'MDL-0002', name: 'Future model slot', family: 'Classification / scoring', version: 'Not registered', runtime: 'Adapter interface', status: 'Planned', description: 'Reserved integration slot. No model is connected.' },
-]
-
 const formatDate = (format, timeZone) => {
   const parts = new Intl.DateTimeFormat('en', {
     day: '2-digit',
@@ -89,6 +84,19 @@ function StatusPill({ value }) {
   return <span className={`status-pill ${type}`}><i />{value}</span>
 }
 
+function AlertBanner({ tone = 'info', title, children }) {
+  const Icon = tone === 'success' ? CheckCircle2 : tone === 'warning' ? AlertTriangle : tone === 'error' ? CircleAlert : CircleAlert
+  return (
+    <div className={`alert-banner alert-${tone}`} role="status">
+      <span className="alert-icon"><Icon size={18} /></span>
+      <div className="alert-copy">
+        {title && <b>{title}</b>}
+        {children && <p>{children}</p>}
+      </div>
+    </div>
+  )
+}
+
 function Button({ children, icon: Icon, variant = 'secondary', size = '', disabled = false, onClick, className = '', type = 'button' }) {
   return <button type={type} disabled={disabled} onClick={onClick} className={cx('button', variant, size, className)}>{Icon && <Icon size={15} strokeWidth={1.9} />}{children}</button>
 }
@@ -97,12 +105,24 @@ function Card({ children, className = '', padding = '' }) {
   return <section className={cx('card', padding, className)}>{children}</section>
 }
 
-function PageHeader({ title, subtitle, eyebrow = 'DATA INTELLIGENCE', actions }) {
-  return <div className="page-header"><div><div className="eyebrow">{eyebrow} <span>/</span> {title.toUpperCase()}</div><h1>{title}</h1><p>{subtitle}</p></div><div className="page-actions">{actions}</div></div>
-}
+function PageHeader({ title, subtitle, eyebrow = 'DATA INTELLIGENCE', actions
+}) {
+  return (
+    <div className="page-header">
+      <div>
+        <div className="eyebrow">
+          {eyebrow} <span>/</span> {title.toUpperCase()}
+        </div>
 
-function MetricCard({ label, value, change, caption, icon: Icon, tone = 'blue', trend = 'up' }) {
-  return <Card className="metric-card"><div className="metric-top"><span>{label}</span><span className={`metric-icon ${tone}`}><Icon size={18} /></span></div><div className="metric-value">{value}</div><div className="metric-bottom"><span className={trend === 'down' ? 'trend-down' : 'trend-up'}>{trend === 'down' ? <ArrowDownRight size={13} /> : <ArrowUpRight size={13} />}{change}</span><span>{caption}</span></div></Card>
+        <h1>{title}</h1>
+        <p>{subtitle}</p>
+      </div>
+
+      <div className="page-actions">
+        {actions}
+      </div>
+    </div>
+  );
 }
 
 function Table({ columns, rows, empty = 'No records found', rowKey = 'id' }) {
@@ -131,11 +151,9 @@ function ActivityTrendChart({ points = [], interval }) {
   const bottom = 140;
   const paddingX = 12;
 
-  const [activeIndex, setActiveIndex] = useState(
-    Math.max(points.length - 1, 0)
-  );
+  const [activeIndex, setActiveIndex] = useState(Math.max(points.length - 1, 0));
+  const [lockedIndex, setLockedIndex] = useState(null);
 
-  // Prevent errors when there is no data
   if (!points.length) return null;
 
   const values = points.map(
@@ -168,12 +186,24 @@ function ActivityTrendChart({ points = [], interval }) {
       (bottom - top),
   }));
 
-  const safeIndex = Math.min(
-    activeIndex,
-    coords.length - 1
-  );
-
+  const safeIndex = Math.min(activeIndex, coords.length - 1);
   const activePoint = coords[safeIndex];
+
+  const pickNearest = (clientX, rect) => {
+    if (!rect || !coords.length) return;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const x = ratio * width;
+    let nearest = 0;
+    let best = Infinity;
+    coords.forEach((point, index) => {
+      const dist = Math.abs(point.x - x);
+      if (dist < best) {
+        best = dist;
+        nearest = index;
+      }
+    });
+    setActiveIndex(nearest);
+  };
 
   // Smooth cubic Bézier line
   const linePath = coords.reduce((path, point, index) => {
@@ -249,7 +279,11 @@ function ActivityTrendChart({ points = [], interval }) {
       </div>
 
       <div className="trend-main">
-        <div className="trend-plot">
+        <div
+          className="trend-plot"
+          onMouseMove={(event) => { if (lockedIndex === null) pickNearest(event.clientX, event.currentTarget.getBoundingClientRect()); }}
+          onMouseLeave={() => { if (lockedIndex !== null) setActiveIndex(lockedIndex); }}
+        >
 
           <svg
             viewBox={`0 0 ${width} ${height}`}
@@ -328,8 +362,8 @@ function ActivityTrendChart({ points = [], interval }) {
             <circle
               cx={activePoint.x}
               cy={activePoint.y}
-              r="7"
-              fill="var(--card-bg)"
+              r="5.5"
+              fill="var(--background-secondary)"
               stroke="var(--chart-line)"
               strokeWidth="2.5"
               vectorEffect="non-scaling-stroke"
@@ -342,36 +376,23 @@ function ActivityTrendChart({ points = [], interval }) {
               <button
                 key={`${bucketOf(point)}-${point.index}`}
                 type="button"
-                className={`trend-point ${
-                  safeIndex === point.index
-                    ? "is-active"
-                    : ""
-                }`}
-                style={{
-                  left: `${(point.x / width) * 100}%`,
-                  top: `${(point.y / height) * 100}%`,
-                }}
+                className={`trend-point ${safeIndex === point.index ? "is-active" : ""}`}
+                style={{ left: `${(point.x / width) * 100}%`, top: `${(point.y / height) * 100}%` }}
                 aria-label={fullLabel(point)}
                 aria-pressed={safeIndex === point.index}
                 title={fullLabel(point)}
-                onClick={() => setActiveIndex(point.index)}
+                onClick={() => { setActiveIndex(point.index); setLockedIndex((prev) => (prev === point.index ? null : point.index)); }}
                 onFocus={() => setActiveIndex(point.index)}
               />
             ))}
           </div>
 
           {/* Floating tooltip */}
-          <div
-            className="trend-tooltip"
-            style={{
-              left: `${tooltipLeft}%`,
-              top: `${tooltipTop}%`,
-            }}
-          >
-            <strong>
-              {Number(activePoint.processed || 0).toLocaleString()}
-            </strong>
+          <div className="trend-tooltip" style={{ left: `${tooltipLeft}%`, top: `${tooltipTop}%` }}>
+            <span className="trend-tooltip-label">{bucketOf(activePoint) || 'Unknown interval'}</span>
+            <strong>{Number(activePoint.processed || 0).toLocaleString()}</strong>
             <span>Records processed</span>
+            <span>{activePoint.runs || 0} runs · {activePoint.reviews || 0} reviews</span>
           </div>
         </div>
 
@@ -400,10 +421,65 @@ function ActivityTrendChart({ points = [], interval }) {
 }
 
 
-function Donut({ segments, total }) {
+function SpringCheck({ label, checked, onChange, disabled = false }) {
+  return (
+    <label className={`spring-check ${checked ? 'is-checked' : ''} ${disabled ? 'is-disabled' : ''}`}>
+      <input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
+      <span className="spring-check__press" aria-hidden="true">
+        <span className="spring-check__box">
+          <span className="spring-check__ring" />
+          <span className="spring-check__fill" />
+          <svg className="spring-check__tick" viewBox="0 0 24 24"><path d="M5 12.5 10 17l9-10" /></svg>
+        </span>
+      </span>
+      <span className="spring-check__label">{label}</span>
+    </label>
+  )
+}
+
+function Donut({ segments, total, hoveredIndex, onHoverChange }) {
   let offset = 0
   const colors = ['#32A789', '#E7AB4C', '#A9B4C6']
-  return <svg className="donut-svg" viewBox="0 0 120 120" aria-label="Decision distribution from prediction data"><circle cx="60" cy="60" r="43" fill="none" stroke="#edf0f5" strokeWidth="13"/>{segments.map((value, index) => { const dash = (value / total) * 270.2; const node = <circle key={index} cx="60" cy="60" r="43" fill="none" stroke={colors[index]} strokeWidth="13" strokeDasharray={`${dash} ${270.2 - dash}`} strokeDashoffset={-offset} transform="rotate(-90 60 60)" strokeLinecap="butt"/>; offset += dash; return node })}<text x="60" y="57" textAnchor="middle" className="donut-value">{total.toLocaleString()}</text><text x="60" y="72" textAnchor="middle" className="donut-label">pairs</text></svg>
+  const labels = ['Matched', 'Review', 'Non-match']
+  const centerValue = hoveredIndex === null ? total : segments[hoveredIndex]
+  const centerLabel = hoveredIndex === null ? 'pairs' : labels[hoveredIndex]
+  return <svg className="donut-svg" viewBox="0 0 120 120" role="img" aria-label="Decision distribution from prediction data" onMouseLeave={() => onHoverChange(null)}>{segments.map((value, index) => { const dash = (value / total) * 270.2; const node = <circle key={index} cx="60" cy="60" r="43" fill="none" stroke={colors[index]} strokeWidth={hoveredIndex === null || hoveredIndex === index ? 13 : 9} opacity={hoveredIndex === null || hoveredIndex === index ? 1 : .32} strokeDasharray={`${dash} ${270.2 - dash}`} strokeDashoffset={-offset} transform="rotate(-90 60 60)" strokeLinecap="butt" onMouseEnter={() => onHoverChange(index)} />; offset += dash; return node })}<text x="60" y="57" textAnchor="middle" className="donut-value">{centerValue.toLocaleString()}</text><text x="60" y="72" textAnchor="middle" className="donut-label">{centerLabel}</text></svg>
+}
+
+function MetricCard({
+  label,
+  value,
+  change,
+  caption,
+  icon: Icon,
+  tone = 'blue',
+  trend = 'up'
+}) {
+  return (
+    <Card className="metric-card">
+      <div className="metric-top">
+        <span>{label}</span>
+
+        <span className={`metric-icon ${tone}`}>
+          {Icon && <Icon size={18} />}
+        </span>
+      </div>
+
+      <div className="metric-value">{value}</div>
+
+      <div className="metric-bottom">
+        <span className={trend === 'down' ? 'trend-down' : 'trend-up'}>
+          {trend === 'down'
+            ? <ArrowDownRight size={13} />
+            : <ArrowUpRight size={13} />
+          }
+          {change}
+        </span>
+
+        <span>{caption}</span>
+      </div>
+    </Card>
+  )
 }
 
 function App() {
@@ -412,7 +488,9 @@ function App() {
     const saved = localStorage.getItem('theme')
     return saved === 'dark'
   })
+  const [engines, setEngines] = useState([])
   const [collapsed, setCollapsed] = useState(false)
+  const [hoveredDistribution, setHoveredDistribution] = useState(null)
   const [mobileMenu, setMobileMenu] = useState(false)
   const [globalSearch, setGlobalSearch] = useState('')
   const [toast, setToast] = useState('')
@@ -462,7 +540,6 @@ function App() {
   const [datasetSearch, setDatasetSearch] = useState('')
   const [runFilter, setRunFilter] = useState('All')
   const [sourceTab, setSourceTab] = useState('files')
-  const [models, setModels] = useState(modelSeed)
   const [modelVersions, setModelVersions] = useState([])
   const [modelPage, setModelPage] = useState(1)
   const [modelInfo, setModelInfo] = useState(null)
@@ -470,7 +547,7 @@ function App() {
   const [retrainLog, setRetrainLog] = useState('')
   const retrainOffset = useRef(0)
   const [jobDataset, setJobDataset] = useState('')
-  const [jobEngine, setJobEngine] = useState('MDL-0001')
+  const [jobEngine, setJobEngine] = useState('splink_duckdb')
   const [jobName, setJobName] = useState('Customer deduplication · Q4')
   const [jobRunning, setJobRunning] = useState(false)
   const [jobElapsed, setJobElapsed] = useState(0)
@@ -483,10 +560,9 @@ function App() {
     'address_std', 'city_std', 'state_std', 'country_std',
     'dob_std', 'dob_year_std',
   ]
-  const [showModelModal, setShowModelModal] = useState(false)
   const [connectionName, setConnectionName] = useState('Analytics PostgreSQL')
-  const [modelName, setModelName] = useState('')
   const [connectionStatus, setConnectionStatus] = useState('Not tested')
+  const [trendRefresh, setTrendRefresh] = useState(0)
   const [sourceType, setSourceType] = useState('PostgreSQL')
   const [outputTable, setOutputTable] = useState('public.dedup_outputs')
   const [reviewSearch, setReviewSearch] = useState('')
@@ -503,6 +579,11 @@ function App() {
   const userNavigated = useRef(false)
   const [liveState, setLiveState] = useState('loading')
   const [liveStats, setLiveStats] = useState(null)
+  const activeRunId = liveStats?.run_id || null
+  const [pipelineHealth, setPipelineHealth] = useState(null)
+  const [dataQuality, setDataQuality] = useState(null)
+  const [dataLineage, setDataLineage] = useState(null)
+  const [mlHealth, setMlHealth] = useState(null)
   const [liveModel, setLiveModel] = useState(null)
   const [liveError, setLiveError] = useState('')
   const [backendDatasets, setBackendDatasets] = useState([])
@@ -527,12 +608,12 @@ function App() {
   const [supabaseDataPreview, setSupabaseDataPreview] = useState(null)
   const [supabaseIngestingTable, setSupabaseIngestingTable] = useState('')
   const [activityFeed, setActivityFeed] = useState([])
+  const [activityPage, setActivityPage] = useState(0)
   const [activityTrend, setActivityTrend] = useState([])
   const [activityTrendMeta, setActivityTrendMeta] = useState(null)
   const [activityTrendLoading, setActivityTrendLoading] = useState(false)
   const [activityTrendError, setActivityTrendError] = useState('')
   const [trendRange, setTrendRange] = useState('7d')
-  const [trendRefresh, setTrendRefresh] = useState(0)
   const activityTrendRequest = useRef(0)
   const [outputDestinations, setOutputDestinations] = useState([])
   const [entities, setEntities] = useState([])
@@ -570,57 +651,99 @@ function App() {
   const [settingsError, setSettingsError] = useState('')
   const [refreshTick, setRefreshTick] = useState(0)
 
+  
   useEffect(() => {
     const refreshData = async () => {
       try {
         if (activePage === 'dashboard' || activePage === 'analytics') {
           const stats = await dedupApi.getStats()
           setLiveStats(stats)
-          const activity = await dedupApi.getActivityFeed(15)
+
+          const activity = await dedupApi.getActivityFeed(40)
           setActivityFeed(activity.activities || [])
+          setActivityPage(0)
+
+          const [ph, dq, dl, mh] = await Promise.all([
+            dedupApi.getPipelineHealth().catch(() => null),
+            dedupApi.getDataQuality().catch(() => null),
+            dedupApi.getDataLineage().catch(() => null),
+            dedupApi.getMlHealth().catch(() => null),
+          ])
+
+          if (ph) setPipelineHealth(ph)
+          if (dq) setDataQuality(dq)
+          if (dl) setDataLineage(dl)
+          if (mh) setMlHealth(mh)
         }
+
         if (activePage === 'processing' || activePage === 'history') {
           loadRuns(1, false)
         }
+
         if (activePage === 'models') {
           loadModelData()
+
           if (retrainStatus !== 'running') {
             const s = await dedupApi.getRetrainStatus().catch(() => null)
-            if (s?.status === 'running' || s?.running) setRetrainStatus('running')
+
+            if (s?.status === 'running' || s?.running) {
+              setRetrainStatus('running')
+            }
           }
         }
+
         if (activePage === 'settings' && !settingsDirty && !settingsSaving) {
           const payload = await dedupApi.getWorkspaceSettings()
           setWorkspaceSettings(payload.settings)
         }
+
         if (retrainStatus === 'running') {
           const res = await dedupApi.getRetrainLog(retrainOffset.current)
+
           if (res.text) {
             setRetrainLog(prev => prev + res.text)
             retrainOffset.current = res.size
           }
+
           const statusPayload = res.status || {}
-          const done = !res.running || ['completed', 'failed'].includes(statusPayload.status)
+          const done =
+            !res.running ||
+            ['completed', 'failed'].includes(statusPayload.status)
+
           if (done) {
-            const finalStatus = statusPayload.status || (res.running ? 'running' : 'completed')
+            const finalStatus =
+              statusPayload.status || (res.running ? 'running' : 'completed')
+
             setRetrainStatus(null)
+
             loadModelData()
             loadEvaluation().catch(() => {})
             dedupApi.getStats().then(setLiveStats).catch(() => {})
+
             if (finalStatus === 'completed') {
-              flash(statusPayload.version ? `Retrain selesai. Model aktif: ${statusPayload.version}` : 'Retrain selesai.')
+              flash(
+                statusPayload.version
+                  ? `Retrain selesai. Model aktif: ${statusPayload.version}`
+                  : 'Retrain selesai.'
+              )
             } else if (finalStatus === 'failed') {
-              flash(`Retrain gagal: ${statusPayload.error || 'Cek retrain log.'}`)
+              flash(
+                `Retrain gagal: ${statusPayload.error || 'Cek retrain log.'}`
+              )
             }
           }
         }
       } catch (e) {
-        
+        console.error('Gagal memperbarui data:', e)
       }
     }
+
+    refreshData()
+
     const id = setInterval(refreshData, 5000)
+
     return () => clearInterval(id)
-  }, [activePage, selectedReview, reviewDecisionFilter, retrainStatus, refreshTick, settingsDirty, settingsSaving])
+  }, [ activePage, selectedReview, reviewDecisionFilter, retrainStatus, refreshTick, settingsDirty, settingsSaving])
 
   const navItem = navigation.flatMap(group => group.items).find(item => item.id === activePage)
   const meta = pageMeta[activePage]
@@ -766,62 +889,107 @@ function App() {
       if (requestId === reviewQueueRequest.current) setReviewQueueLoading(false)
     }
   }
-  const loadLive = async () => {
-    try {
-      const [stats, model, datasetsResponse] = await Promise.all([
-        dedupApi.getStats(),
-        dedupApi.getModelInfo().catch(() => null),
-        dedupApi.getDatasets().catch(() => null),
-      ]);
-      setLiveStats(stats);
-      setLiveModel(model);
-      const currentDatasets = datasetsResponse?.datasets || []
-      setBackendDatasets(currentDatasets);
-      setDatasets(currentDatasets.map(toDatasetRow))
-      dedupApi.getReviewSummary()
-        .then(setReviewSummary)
-        .catch(() => setReviewSummary(null));
-      dedupApi.getActivityFeed()
-        .then(res => setActivityFeed(res.activities || []))
-        .catch(() => setActivityFeed([]));
-      dedupApi.getOutputDestinations()
-        .then(res => setOutputDestinations(res.destinations || []))
-        .catch(() => setOutputDestinations([]))
-      Promise.resolve().then(() => Promise.all([
-        dedupApi.getDatabaseStatus(),
-        dedupApi.getDatabaseTables(),
-      ])).then(([status, tables]) => {
+  
+const loadLive = async () => {
+  try {
+    const reviewSummaryPromise = dedupApi.getReviewSummary()
+    const activityFeedPromise = dedupApi.getActivityFeed(40)
+    const outputDestinationsPromise = dedupApi.getOutputDestinations()
+    const enginesPromise = dedupApi.getEngines()
+    const databasePromise = Promise.all([
+      dedupApi.getDatabaseStatus(),
+      dedupApi.getDatabaseTables(),
+    ])
+
+    const supabasePromise = Promise.all([
+      dedupApi.getSupabaseStatus().catch(() => null),
+      dedupApi.getSupabaseTables().catch(() => null),
+      dedupApi.getSupabaseDatasets().catch(() => null),
+    ])
+
+    const [stats, model, datasetsResponse] = await Promise.all([
+      dedupApi.getStats(),
+      dedupApi.getModelInfo().catch(() => null),
+      dedupApi.getDatasets().catch(() => null),
+    ])
+
+    setLiveStats(stats)
+    setLiveModel(model)
+
+    const currentDatasets = datasetsResponse?.datasets || []
+
+    setBackendDatasets(currentDatasets)
+    setDatasets(currentDatasets.map(toDatasetRow))
+
+    reviewSummaryPromise
+      .then(setReviewSummary)
+      .catch(() => setReviewSummary(null))
+
+    activityFeedPromise
+      .then(res => setActivityFeed(res.activities || []))
+      .catch(() => setActivityFeed([]))
+
+    outputDestinationsPromise
+      .then(res => setOutputDestinations(res.destinations || []))
+      .catch(() => setOutputDestinations([]))
+
+    enginesPromise
+      .then(res => {
+        const list = res.engines || []
+
+        setEngines(list)
+
+        if (list.length && !list.some(item => item.id === jobEngine)) {
+          setJobEngine(list[0].id)
+        }
+      })
+      .catch(() => setEngines([]))
+
+    databasePromise
+      .then(([status, tables]) => {
         setDatabaseStatus(status)
-        setConnectionStatus(status?.status === 'connected' ? 'Connected' : 'Unavailable')
+
+        setConnectionStatus(
+          status?.status === 'connected'
+            ? 'Connected'
+            : 'Unavailable'
+        )
+
         setDatabaseTables(tables.tables || [])
         setDatabaseIngestibleTables(tables.ingestible_tables || [])
-      }).catch(() => {
-        setDatabaseStatus({ status: 'unavailable', table_count: 0 })
+      })
+      .catch(() => {
+        setDatabaseStatus({
+          status: 'unavailable',
+          table_count: 0,
+        })
+
         setDatabaseTables([])
         setDatabaseIngestibleTables([])
+        setConnectionStatus('Unavailable')
       })
-      Promise.all([
-        dedupApi.getSupabaseStatus().catch(() => null),
-        dedupApi.getSupabaseTables().catch(() => null),
-        dedupApi.getSupabaseDatasets().catch(() => null),
-      ]).then(([sStatus, sTables, sDatasets]) => {
-        setSupabaseStatus(sStatus || { status: 'unavailable' })
-        setSupabaseTables(sTables?.tables || [])
-        setSupabaseDatasets(sDatasets?.datasets || [])
-      }).catch(() => {
-        setSupabaseStatus({ status: 'unavailable' })
-        setSupabaseTables([])
-        setSupabaseDatasets([])
-      })
-      setLiveError("");
-      setLiveState("live");
-    } catch (error) {
-      setLiveError(error.message || String(error));
-      setLiveState("offline");
-      setReviews([]);
-      setSelectedReview(null);
-    }
+
+    supabasePromise.then(([sStatus, sTables, sDatasets]) => {
+      setSupabaseStatus(sStatus || { status: 'unavailable' })
+      setSupabaseTables(sTables?.tables || [])
+      setSupabaseDatasets(sDatasets?.datasets || [])
+    }).catch(() => {
+      setSupabaseStatus({ status: 'unavailable' })
+      setSupabaseTables([])
+      setSupabaseDatasets([])
+    })
+
+    setLiveError('')
+    setLiveState('live')
+
+  } catch (error) {
+    setLiveError(error.message || String(error))
+    setLiveState('offline')
+    setReviews([])
+    setSelectedReview(null)
   }
+}
+
   const loadActivityTrend = async () => {
     const requestId = ++activityTrendRequest.current
     const { days, interval } = activityRanges[trendRange]
@@ -1405,23 +1573,37 @@ function App() {
     URL.revokeObjectURL(url)
     flash('Live dashboard stats exported.')
   }
-  const addModel = () => {
-    if (!modelName.trim()) return
-    const id = `MDL-${String(models.length + 1).padStart(4, '0')}`
-    setModels(current => [...current, { id, name: modelName.trim(), family: 'Custom processing engine', version: 'Unversioned', runtime: 'Adapter not connected', status: 'Planned', description: 'Local registry placeholder. Add a backend adapter before execution.' }])
-    setModelName('')
-    setShowModelModal(false)
-    flash('Model placeholder added to the local registry.')
-  }
-
   const renderDashboard = () => {
     const distribution = liveStats
       ? [liveStats.matches, liveStats.review, liveStats.non_matches]
       : []
-    const distributionTotal = liveStats ? (liveStats.matches + liveStats.review + liveStats.non_matches) : 0
-    const percentage = value => distributionTotal
-      ? `${((value / distributionTotal) * 100).toFixed(1)}%`
-      : '—'
+
+    const distributionTotal = liveStats
+      ? liveStats.matches + liveStats.review + liveStats.non_matches
+      : 0
+
+    const percentage = value =>
+      distributionTotal
+        ? `${((value / distributionTotal) * 100).toFixed(1)}%`
+        : '—'
+
+    const sortedActivity = [...activityFeed].sort((a, b) => {
+      const ta = a?.time ? new Date(a.time).getTime() : 0
+      const tb = b?.time ? new Date(b.time).getTime() : 0
+      return tb - ta
+    })
+
+    const activityPageSize = 8
+
+    const activityTotalPages = Math.max(1, Math.ceil(sortedActivity.length / activityPageSize)
+    )
+
+    const safeActivityPage = Math.min(activityPage, activityTotalPages - 1
+    )
+
+    const visibleActivity = sortedActivity.slice(safeActivityPage * activityPageSize, safeActivityPage * activityPageSize + activityPageSize
+    )
+
     return (
       <>
         <PageHeader
@@ -1609,23 +1791,15 @@ function App() {
             </div>
             {distributionTotal > 0 ? (
               <div className="donut-wrap">
-                <Donut segments={distribution} total={distributionTotal} />
-                <div className="donut-legend">
-                  <div>
-                    <i className="green" />
-                    <span>Matched</span>
-                    <b>{percentage(distribution[0])}</b>
-                  </div>
-                  <div>
-                    <i className="amber" />
-                    <span>Review</span>
-                    <b>{percentage(distribution[1])}</b>
-                  </div>
-                  <div>
-                    <i className="grey" />
-                    <span>Non-match</span>
-                    <b>{percentage(distribution[2])}</b>
-                  </div>
+                <Donut segments={distribution} total={distributionTotal} hoveredIndex={hoveredDistribution} onHoverChange={setHoveredDistribution} />
+                <div className="donut-legend" onMouseLeave={() => setHoveredDistribution(null)}>
+                  {['Matched', 'Review', 'Non-match'].map((label, index) => (
+                    <button className={`donut-legend-row ${hoveredDistribution === null || hoveredDistribution === index ? 'is-visible' : 'is-muted'}`} key={label} onMouseEnter={() => setHoveredDistribution(index)} onFocus={() => setHoveredDistribution(index)} onBlur={() => setHoveredDistribution(null)}>
+                      <i className={['green', 'amber', 'grey'][index]} />
+                      <span>{label}</span>
+                      <b>{percentage(distribution[index])}</b>
+                    </button>
+                  ))}
                 </div>
               </div>
             ) : (
@@ -1641,6 +1815,7 @@ function App() {
               <CircleAlert size={14} /> Counts reflect current predictions, not
               independently validated model quality.
             </div>
+            {distributionTotal > 0 && <div className="distribution-footnote"><b>{['Matched', 'Review', 'Non-match'][distribution.reduce((best, value, index) => value > distribution[best] ? index : best, 0)]} is the largest current decision group</b><span>Hover a segment or row to inspect each decision.</span></div>}
           </Card>
           <Card className="runs-card">
             <div className="card-header">
@@ -1680,12 +1855,14 @@ function App() {
             <div className="card-header">
               <div>
                 <h3>Workspace activity</h3>
-                <p>Audit-backed events</p>
+                <p>8 terbaru per halaman</p>
               </div>
+              {sortedActivity.length > activityPageSize && <div className="activity-page-nav"><button type="button" className="icon-button" aria-label="Aktivitas lebih baru" disabled={safeActivityPage === 0} onClick={() => setActivityPage((p) => Math.max(0, p - 1))}><ChevronLeft size={15} /></button><small>{safeActivityPage + 1}/{activityTotalPages}</small><button type="button" className="icon-button" aria-label="Aktivitas lebih lama" disabled={safeActivityPage >= activityTotalPages - 1} onClick={() => setActivityPage((p) => Math.min(activityTotalPages - 1, p + 1))}><ChevronRight size={15} /></button></div>}
             </div>
+            
             <div className="activity-list">
-              {activityFeed.length ? (
-                activityFeed.map((item, index) => {
+              {visibleActivity.length ? (
+                visibleActivity.map((item, index) => {
                   const Icon =
                     item.icon ||
                     (item.type === "review"
@@ -1693,21 +1870,30 @@ function App() {
                       : item.type === "dataset"
                         ? Table2
                         : Workflow);
+
                   const formattedTime = item.time
-                    ? new Date(item.time).toLocaleTimeString([], {
+                    ? new Date(item.time).toLocaleString("id-ID", {
+                        day: "2-digit",
+                        month: "short",
                         hour: "2-digit",
                         minute: "2-digit",
                       })
                     : "—";
+
                   return (
-                    <div className="activity-item" key={index}>
-                      <span className={`activity-symbol ${item.tone}`}>
+                    <div
+                      className="activity-item"
+                      key={`${item.time || "t"}-${index}`}
+                    >
+                      <span className={`activity-symbol ${item.tone || ""}`}>
                         <Icon size={15} />
                       </span>
+
                       <div>
                         <b>{item.title}</b>
                         <p>{item.detail}</p>
                       </div>
+
                       <small>{formattedTime}</small>
                     </div>
                   );
@@ -1719,6 +1905,70 @@ function App() {
                   <span>No audit events recorded yet.</span>
                 </div>
               )}
+            </div>
+          </Card>
+        </div>
+        <div className="ml-engineering-grid">
+          <Card className="ml-health-card">
+            <div className="card-header">
+              <div><h3>Model health</h3><p>Active model quality and operational status</p></div>
+              <StatusPill value={mlHealth?.status || "Not available"} />
+            </div>
+            <div className="de-kpi-grid">
+              <div><span>Active model</span><b>{mlHealth?.model?.version || "—"}</b></div>
+              <div><span>Precision</span><b>{typeof mlHealth?.metrics?.precision === "number" ? mlHealth.metrics.precision.toFixed(3) : "—"}</b></div>
+              <div><span>Recall</span><b>{typeof mlHealth?.metrics?.recall === "number" ? mlHealth.metrics.recall.toFixed(3) : "—"}</b></div>
+              <div><span>F1 score</span><b>{typeof mlHealth?.metrics?.f1 === "number" ? mlHealth.metrics.f1.toFixed(3) : "—"}</b></div>
+            </div>
+            <div className="alert-list">
+              {(mlHealth?.alerts || []).map(alert => <div className="ml-alert" key={alert.code}><AlertTriangle size={14} /><span>{alert.message}</span></div>)}
+              {!mlHealth?.alerts?.length && <span className="muted">Tidak ada peringatan model.</span>}
+            </div>
+          </Card>
+        </div>
+        <div className="data-engineering-grid">
+          <Card className="data-health-card">
+            <div className="card-header">
+              <div>
+                <h3>Data engineering health</h3>
+                <p>Pipeline and data-quality signals from the latest run</p>
+              </div>
+              <StatusPill value={pipelineHealth?.status || "Not available"} />
+            </div>
+            <div className="de-kpi-grid">
+              <div><span>Records in</span><b>{pipelineHealth?.row_counts?.records_in?.toLocaleString?.() || "—"}</b></div>
+              <div><span>Pairs scored</span><b>{pipelineHealth?.row_counts?.pairs_scored?.toLocaleString?.() || "—"}</b></div>
+              <div><span>Quality status</span><b>{dataQuality?.status || "—"}</b></div>
+              <div><span>Issues</span><b>{dataQuality?.issues?.length ?? "—"}</b></div>
+            </div>
+            <div className="stage-list">
+              {(pipelineHealth?.stages || []).map(stage => (
+                <div className="stage-row" key={stage.name}>
+                  <span>{stage.name}</span><StatusPill value={stage.status} />
+                </div>
+              ))}
+              {!pipelineHealth?.stages?.length && <span className="muted">Pipeline health belum tersedia.</span>}
+            </div>
+          </Card>
+          <Card className="lineage-card">
+            <div className="card-header">
+              <div>
+                <h3>Data lineage</h3>
+                <p>Dataset → run → output artefacts</p>
+              </div>
+              <Database size={18} />
+            </div>
+            <div className="lineage-summary">
+              <span>Dataset aktif</span><b>{dataLineage?.active_dataset?.name || "Belum ada"}</b>
+              <span>Model aktif</span><b>{dataLineage?.active_model?.version || "Belum ada"}</b>
+            </div>
+            <div className="stage-list">
+              {(dataLineage?.artifacts || []).slice(0, 5).map(artifact => (
+                <div className="stage-row" key={artifact.name}>
+                  <span>{artifact.name}</span><StatusPill value={artifact.exists ? "available" : "missing"} />
+                </div>
+              ))}
+              {!dataLineage?.artifacts?.length && <span className="muted">Lineage belum tersedia.</span>}
             </div>
           </Card>
         </div>
@@ -2075,6 +2325,16 @@ function App() {
           tone="amber"
         />
       </div>
+      <div className="alert-stack">
+        <AlertBanner tone="success" title="Validated">
+          {`${datasets.filter((row) => row.status === 'Validated').length} dataset siap dipakai.`}
+        </AlertBanner>
+        <AlertBanner tone={datasets.filter((row) => row.status !== 'Validated').length > 0 ? 'warning' : 'success'} title="Needs attention">
+          {datasets.filter((row) => row.status !== 'Validated').length > 0
+            ? `${datasets.filter((row) => row.status !== 'Validated').length} dataset perlu dicek (mapping/validasi).`
+            : 'Semua dataset sudah tervalidasi.'}
+        </AlertBanner>
+      </div>
       <Card className="table-card">
         <div className="table-toolbar">
           <div className="search-field">
@@ -2272,26 +2532,17 @@ function App() {
                   {availableComparisonColumns.map((col) => {
                     const checked = selectedColumns.includes(col);
                     return (
-                      <label
-                        key={col}
-                        className={`column-chip ${checked ? "is-checked" : ""}`}
-                      >
-                        <input
-                          type="checkbox"
-                          className="checkbox-input"
+                      <div key={col} className={`column-chip ${checked ? "is-checked" : ""}`}>
+                        <SpringCheck
+                          label={col}
                           checked={checked}
-                          value={col}
-                          onChange={() =>
+                          onChange={(nextChecked) =>
                             setSelectedColumns((prev) =>
-                              prev.includes(col)
-                                ? prev.filter((c) => c !== col)
-                                : [...prev, col],
+                              nextChecked ? [...prev, col] : prev.filter((c) => c !== col),
                             )
                           }
                         />
-                        <span className="checkbox-box" aria-hidden="true" />
-                        <span className="column-chip-text">{col}</span>
-                      </label>
+                      </div>
                     );
                   })}
                 </div>
@@ -2341,27 +2592,27 @@ function App() {
                 </button>
               </div>
               <div className="engine-select-list">
-                {models.map((model) => (
+                {engines.map((engine) => (
                   <button
-                    key={model.id}
+                    key={engine.id}
                     className={cx(
                       "engine-select",
-                      jobEngine === model.id && "selected",
+                      jobEngine === engine.id && "selected",
                     )}
-                    onClick={() => setJobEngine(model.id)}
+                    onClick={() => setJobEngine(engine.id)}
                   >
                     <span className="engine-select-icon">
                       <BrainCircuit size={18} />
                     </span>
                     <span className="engine-select-text">
-                      <b>{model.name}</b>
+                      <b>{engine.name}</b>
                       <small>
-                        {model.family} · {model.runtime}
+                        {engine.family} · {engine.runtime}
                       </small>
                     </span>
                     <span className="engine-select-state">
-                      <StatusPill value={model.status} />
-                      {jobEngine === model.id && <CheckCircle2 size={17} />}
+                      <StatusPill value={engine.status} />
+                      {jobEngine === engine.id && <CheckCircle2 size={17} />}
                     </span>
                   </button>
                 ))}
@@ -2430,7 +2681,7 @@ function App() {
               <div className="summary-pair">
                 <span>Processing engine</span>
                 <b>
-                  {models.find((item) => item.id === jobEngine)?.name || "—"}
+                  {engines.find((item) => item.id === jobEngine)?.name || "—"}
                 </b>
               </div>
               <div className="summary-pair">
@@ -2572,6 +2823,24 @@ function App() {
       <div className="review-progress">
         <div><span>Queue share</span><b>{liveStats ? `${Math.round(liveStats.review / Math.max(liveStats.total_pairs,1) * 100)}%` : '—'}</b></div>
         <div className="progress-track"><span style={{width:liveStats ? `${Math.round(liveStats.review / Math.max(liveStats.total_pairs,1) * 100)}%` : '0%'}}/></div>
+      </div>
+      <div className="alert-stack">
+        <AlertBanner tone={(liveStats?.review || 0) > 0 ? 'warning' : 'success'} title="Awaiting review">
+          {liveStats ? `${liveStats.review.toLocaleString()} pasang menunggu keputusan.` : 'Data review belum tersedia.'}
+        </AlertBanner>
+        <AlertBanner tone="info" title="Reviewed today (audit)">
+          {reviewSummary ? `${reviewSummary.reviewed_today.toLocaleString()} keputusan hari ini.` : 'Audit hari ini belum tersedia.'}
+        </AlertBanner>
+        <AlertBanner tone={reviewSummary?.agreement_rate != null && reviewSummary.agreement_rate >= 0.8 ? 'success' : 'info'} title="Agreement rate">
+          {reviewSummary?.agreement_rate !== null && reviewSummary?.agreement_rate !== undefined
+            ? `${(reviewSummary.agreement_rate * 100).toFixed(1)}% kesepakatan audit.`
+            : 'Agreement rate belum tersedia.'}
+        </AlertBanner>
+        <AlertBanner tone={selectedPair ? 'info' : 'warning'} title="Pair inspection">
+          {selectedPair
+            ? `Memeriksa ${selectedPair.left?.id || selectedPair.id} vs ${selectedPair.right?.id || '?'}.`
+            : 'Pilih pasangan untuk melihat detail perbandingan.'}
+        </AlertBanner>
       </div>
       <div className="review-workspace">
         <Card className="review-list-card">
@@ -2733,6 +3002,16 @@ function App() {
         <div><span className="kpi-dot blue"/><div><b>{entitySummary.total_clusters.toLocaleString()}</b><small>Resolved entities (2+ member)</small></div></div>
         <div><span className="kpi-dot mint"/><div><b>{entitySummary.total_entities.toLocaleString()}</b><small>Total entities (incl. singletons)</small></div></div>
         <div><span className="kpi-dot amber"/><div><b>{conflicts.length.toLocaleString()}</b><small>Documented conflicts</small></div></div>
+      </div>
+      <div className="alert-stack">
+        <AlertBanner tone="success" title="Resolved">
+          {`${entitySummary.total_clusters.toLocaleString()} entitas sudah terbentuk (2+ anggota).`}
+        </AlertBanner>
+        <AlertBanner tone={conflicts.length > 0 ? 'warning' : 'success'} title="Document conflicts">
+          {conflicts.length > 0
+            ? `${conflicts.length.toLocaleString()} konflik perlu ditinjau.`
+            : 'Tidak ada konflik tercatat.'}
+        </AlertBanner>
       </div>
       <div className="review-workspace">
         <Card className="review-list-card">
@@ -2958,6 +3237,16 @@ function App() {
           tone="amber"
         />
       </div>
+      <div className="alert-stack">
+        <AlertBanner tone="success" title="Successful">
+          {`${runs.filter(run => ['completed', 'success', 'succeeded'].includes(String(run.status).toLowerCase())).length} run berhasil (halaman ini).`}
+        </AlertBanner>
+        <AlertBanner tone={runs.filter(run => ['failed', 'error', 'cancelled'].includes(String(run.status).toLowerCase())).length > 0 ? 'warning' : 'success'} title="Need attention">
+          {runs.filter(run => ['failed', 'error', 'cancelled'].includes(String(run.status).toLowerCase())).length > 0
+            ? `${runs.filter(run => ['failed', 'error', 'cancelled'].includes(String(run.status).toLowerCase())).length} run gagal/batal perlu dicek.`
+            : 'Tidak ada run yang perlu perhatian.'}
+        </AlertBanner>
+      </div>
       <Card className="table-card">
         <div className="table-toolbar">
           <div className="table-heading">
@@ -3164,9 +3453,13 @@ function App() {
     const evaluationDetail = evaluationError || (evaluation?.status === 'error' ? evaluation.detail : '')
     return <>
       <PageHeader title={meta[0]} subtitle={meta[1]} actions={<div className="date-control"><CalendarDays size={15}/> All available data</div>} />
-      {!evaluated && (
-        <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>Evaluation belum siap</b><p>{evaluation?.detail || 'Pastikan retrain selesai, prediction tersedia, dan gold labels cocok dengan prediction.'}</p></div></div>
-      )}
+      <div className="alert-stack">
+        <AlertBanner tone={evaluated ? 'success' : 'warning'} title={evaluated ? 'Evaluation siap' : 'Evaluation belum siap'}>
+          {evaluated
+            ? `Evaluasi tersedia dari ${evaluation?.prediction_source || 'prediksi'} dibanding ${evaluation?.gold_source || 'gold labels'}.`
+            : (evaluation?.detail || 'Pastikan retrain selesai, prediction tersedia, dan gold labels cocok dengan prediction.')}
+        </AlertBanner>
+      </div>
       <div className="metrics-grid">
         <MetricCard label="Precision" value={metricValue(evaluation?.precision)} change={evaluated ? `${evaluation.evaluation_samples} pasangan` : 'Belum dievaluasi'} caption={evaluated ? evaluation.gold_source : 'menunggu'} icon={TargetIcon} tone="mint"/>
         <MetricCard label="Recall" value={metricValue(evaluation?.recall)} change={evaluated ? `${evaluation.confusion_matrix?.fn || 0} false negative` : 'Belum dievaluasi'} caption={evaluated ? evaluation.prediction_source : 'menunggu '} icon={Gauge} tone="blue"/>
@@ -3856,7 +4149,7 @@ function App() {
           <span className="workspace-avatar">ND</span>
           <span className="workspace-copy">
             <b>Data workspace</b>
-            <small>Personal environment</small>
+            <small>Personal</small>
           </span>
           <ChevronDown size={14} />
         </button>
@@ -3886,18 +4179,6 @@ function App() {
             </div>
           ))}
         </nav>
-        <div className="sidebar-bottom">
-          <div className="help-card">
-            <span>
-              <CircleHelp size={15} />
-            </span>
-            <div>
-              <b>Build something smart</b>
-              <small>Explore platform capabilities</small>
-            </div>
-            <ArrowUpRight size={14} />
-          </div>
-        </div>
       </aside>
 
       {mobileMenu && (
@@ -4180,61 +4461,7 @@ function App() {
           </div>
         </div>
       )}
-      {showModelModal && (
-        <div
-          className="modal-overlay"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setShowModelModal(false);
-          }}
-        >
-          <div className="modal-card">
-            <div className="modal-header">
-              <div>
-                <span className="section-kicker">MODEL REGISTRY</span>
-                <h2>Register a processing engine</h2>
-              </div>
-              <button
-                className="icon-button"
-                onClick={() => setShowModelModal(false)}
-                aria-label="Close model registry"
-              >
-                <X size={17} />
-              </button>
-            </div>
-            <p className="modal-copy">
-              Create a metadata entry. A compatible backend adapter is required
-              before the engine can be executed.
-            </p>
-            <Field label="Model / engine name">
-              <input
-                value={modelName}
-                onChange={(event) => setModelName(event.target.value)}
-                placeholder="e.g. Customer risk scoring"
-              />
-            </Field>
-            <Field label="Processing family">
-              <select defaultValue="Custom processing engine">
-                <option>Custom processing engine</option>
-                <option>Classification</option>
-                <option>Regression</option>
-                <option>Clustering</option>
-                <option>Entity resolution</option>
-                <option>Anomaly detection</option>
-              </select>
-            </Field>
-            <div className="security-callout">
-              <Code2 size={16} /> The registry entry is local only. Runtime
-              loading and validation belong to FastAPI.
-            </div>
-            <div className="modal-actions">
-              <Button onClick={() => setShowModelModal(false)}>Cancel</Button>
-              <Button variant="primary" onClick={addModel}>
-                Create registry entry
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      }
     </div>
   );
 }

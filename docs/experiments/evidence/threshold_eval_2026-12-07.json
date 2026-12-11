@@ -1,0 +1,55 @@
+{
+  "generated_at": "2026-12-07",
+  "purpose": "Angka dasar untuk docs/experiments/threshold_035_vs_084.md",
+  "method": "Dihitung ulang dari artefak lokal, read-only, tanpa menimpa output lama.",
+  "sources": {
+    "gold_labels": "data/labels/gold_labels.csv (3890 baris; 1372 match, 2518 no_match)",
+    "gold_scored": "outputs/gold_scored.parquet (3215 baris; 851 match, 2364 no_match) — snapshot lama",
+    "predictions": "outputs/splink_predictions.parquet (722.408 pasangan, model v20261202_145952)",
+    "predictions_meta": "outputs/splink_predictions.parquet.meta.json"
+  },
+  "A_gold_iris_prediksi_aktif": {
+    "n": 3396,
+    "catatan": "Hanya 3396 dari 3890 pasangan gold yang ada di prediksi aktif. 494 sisanya di luar blocking.",
+    "thresholds": {
+      "0.35": {"tp": 1112, "fp": 58, "fn": 152, "precision": 0.9504, "recall": 0.8797, "f1": 0.9137},
+      "0.50": {"tp": 1091, "fp": 57, "fn": 173, "precision": 0.9503, "recall": 0.8631, "f1": 0.9046},
+      "0.84": {"tp": 1045, "fp": 50, "fn": 219, "precision": 0.9543, "recall": 0.8267, "f1": 0.8860},
+      "0.90": {"tp": 1040, "fp": 47, "fn": 224, "precision": 0.9568, "recall": 0.8228, "f1": 0.8847}
+    },
+    "selisih_084_ke_035": {
+      "tambahan_tp": 67,
+      "tambahan_fp": 8,
+      "delta_recall_pp": 5.30,
+      "delta_precision_pp": -0.39,
+      "precision_pasangan_tambahan": 0.8933,
+      "ci95_precision_pasangan_tambahan": [0.8034, 0.9450],
+      "mcnemar_exact_p": 1.01e-12
+    }
+  },
+  "B_probabilitas_di_dalam_gold_labels": {
+    "n": 3512,
+    "catatan": "Kolom match_probability di gold_labels.csv. Provenance model tidak tercatat; bukan bukti performa model aktif.",
+    "thresholds": {
+      "0.35": {"tp": 1122, "fp": 73, "fn": 2, "precision": 0.9389, "recall": 0.9982, "f1": 0.9677},
+      "0.84": {"tp": 1014, "fp": 59, "fn": 110, "precision": 0.9450, "recall": 0.9021, "f1": 0.9231}
+    }
+  },
+  "C_volume_prediksi_penuh": {
+    "pairs_total": 722408,
+    "records_total": 110617,
+    "pairs_prob_ge_084": 14738,
+    "pairs_prob_ge_035": 15083,
+    "pairs_band_035_084": 345,
+    "records_touched_ge_084": 20267,
+    "records_touched_ge_035": 20530,
+    "decision_counts": {"MATCH": 14193, "REVIEW": 890, "NON_MATCH": 707325},
+    "catatan_decision": "545 pasangan berprobabilitas >= 0.84 ditahan di REVIEW oleh business rule, sehingga MATCH (14.193) != ambang mentah (14.738)."
+  },
+  "kontradiksi_dokumen_lama": [
+    "docs/reports/final_eval_report.md: judul menyebut n=3.890, tetapi tabel hanya memuat 13 pasangan (TP+FP+FN+TN=13).",
+    "outputs/threshold_report.md: recall 0.9976 berasal dari gold_scored.parquet (3.215 baris), bukan gold_labels 3.890.",
+    "docs/_summary_experiment.md: precision/recall 1.0 pada 500 pasangan; tidak ada file label 500 pasangan atau skrip yang menghasilkan angka itu.",
+    "docs/current_state.md: menyebut splink_predictions.parquet 200 pasangan dan pointer model v20261027_074552; aktual 722.408 pasangan, model v20261202_145952."
+  ]
+}

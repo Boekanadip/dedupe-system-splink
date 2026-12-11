@@ -74,7 +74,7 @@ export const dedupApi = {
       `/api/pair/${encodeURIComponent(id1)}/${encodeURIComponent(id2)}`,
     ),
 
-  // selected_columns is a repeated query param in api/app.py, not a JSON body.
+
   runDedup: (columns, scope = "sample", datasetId = null) => {
     const query = new URLSearchParams({ scope });
     if (datasetId) query.set("dataset_id", datasetId);
@@ -204,6 +204,10 @@ export const dedupApi = {
   },
 
   getOutputDestinations: () => apiRequest("/api/output/destinations"),
+  getPipelineHealth: () => apiRequest("/api/pipeline/health"),
+  getDataQuality: () => apiRequest("/api/data/quality"),
+  getDataLineage: () => apiRequest("/api/data/lineage"),
+  getMlHealth: () => apiRequest("/api/ml/health"),
 
   getModelVersions: () => apiRequest("/api/model/versions"),
 
@@ -224,6 +228,8 @@ export const dedupApi = {
       body: JSON.stringify({ version }),
     }),
 
+  getEngines: () => apiRequest("/api/engines"),
+
   testConnection: (payload = {}) =>
     apiRequest("/api/connections/test", {
       method: "POST",
@@ -239,10 +245,12 @@ export const dedupApi = {
     return apiRequest(`/api/supabase/entities?${query}`);
   },
 
-  getSupabaseEntityMembers: (entityId) =>
-    apiRequest(
-      `/api/supabase/entities/${encodeURIComponent(entityId)}/members`,
-    ),
+  getSupabaseEntityMembers: (entityId, runId) => {
+    const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+    return apiRequest(
+      `/api/supabase/entities/${encodeURIComponent(entityId)}/members${query}`,
+    );
+  },
 
   getSupabaseConflicts: ({ status, conflict_type } = {}) => {
     const query = new URLSearchParams();
@@ -261,7 +269,7 @@ export const dedupApi = {
       },
     ),
 
-  // --database backend ke supaase
+  // supabase
   getSupabaseStatus: () => apiRequest("/api/supabase/status"),
 
   getSupabaseTables: () => apiRequest("/api/supabase/tables"),
@@ -321,8 +329,7 @@ export function toReviewRow(pair, detail = null) {
     rightPhone: recordB?.phone_number || "-",
     score: Number.isFinite(probability) ? probability : 0,
     decision: detail?.decision ?? pair.decision,
-    reason: `Match probability: ${
-      Number.isFinite(probability) ? probability.toFixed(4) : "N/A"
-    } · Live Splink evidence`,
+    reason: `Match probability: ${Number.isFinite(probability) ? probability.toFixed(4) : "N/A"
+      } · Live Splink evidence`,
   };
 }

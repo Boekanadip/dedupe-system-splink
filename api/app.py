@@ -598,6 +598,9 @@ def load_dashboard_gold_labels():
 
 def get_reviewed_pair_keys():
     """Pasangan yang sudah diputuskan MATCH/NON_MATCH (untuk menyaring antrean)."""
+    cached = _REVIEWED_KEYS_CACHE.get("keys")
+    if cached is not None:
+        return cached
     keys = set()
     try:
         rows = query_review_audit(
@@ -619,6 +622,7 @@ def get_reviewed_pair_keys():
                 for row in csv.DictReader(fh):
                     if str(row.get("decision", "")).upper() in {"MATCH", "NON_MATCH"}:
                         keys.add(_gold_pair_key(row.get("record_id_l", ""), row.get("record_id_r", "")))
+    _REVIEWED_KEYS_CACHE["keys"] = keys
     return keys
 
 
@@ -1070,6 +1074,92 @@ def prepare_upload_frame(frame, mapping=None):
     return out
 
 
+def entity_rows_from_predictions(predictions: pd.DataFrame, run_id: str):
+    """Kelompokkan pasangan MATCH menjadi entitas untuk satu run."""
+    required = {"record_id_l", "record_id_r", "decision"}
+    if not required.issubset(predictions.columns):
+        raise ValueError("Prediction is missing required entity columns")
+
+    parent = {}
+
+    def find(record_id):
+        parent.setdefault(record_id, record_id)
+        while parent[record_id] != record_id:
+            parent[record_id] = parent[parent[record_id]]
+            record_id = parent[record_id]
+        return record_id
+
+    def union(left, right):
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    matches = predictions[predictions["decision"].astype(str).str.upper() == "MATCH"]
+    for left, right in matches[["record_id_l", "record_id_r"]].itertuples(index=False):
+        left, right = str(left).strip(), str(right).strip()
+        if left and right and left != right:
+            union(left, right)
+
+    components = {}
+    for record_id in parent:
+        components.setdefault(find(record_id), set()).add(record_id)
+
+    entities, memberships = [], []
+    for records in components.values():
+        records = sorted(records)
+        entity_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{run_id}:{'|'.join(records)}"))
+        entities.append((entity_id, records[0], "ACTIVE", run_id))
+        memberships.extend((entity_id, record_id, "predictions", run_id) for record_id in records)
+    return entities, memberships
+
+
+def sync_entity_map_to_supabase(predictions: pd.DataFrame, run_id: str):
+    """Simpan entity hasil run tanpa mengubah run lain."""
+    from api.db import get_supabase_connection
+    from psycopg2.extras import execute_values
+
+    entities, memberships = entity_rows_from_predictions(predictions, run_id)
+    with get_supabase_connection() as conn:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM public.entity_membership WHERE run_id = %s", (run_id,))
+                cur.execute("DELETE FROM public.entity_map WHERE run_id = %s", (run_id,))
+                if entities:
+                    execute_values(
+                        cur,
+                        """INSERT INTO public.entity_map
+                           (entity_id, master_record_id, entity_status, run_id)
+                           VALUES %s""",
+                        entities,
+                    )
+                if memberships:
+                    execute_values(
+                        cur,
+                        """INSERT INTO public.entity_membership
+                           (entity_id, record_id, membership_source, run_id)
+                           VALUES %s""",
+                        memberships,
+                    )
+    return {"entities": len(entities), "memberships": len(memberships)}
+
+
+def build_entity_map_from_run(run_id: str):
+    """Bangun ulang entity dari prediksi run yang sudah tersimpan."""
+    from api.db import get_supabase_connection
+
+    with get_supabase_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT record_id_l, record_id_r, decision
+                   FROM public.predictions WHERE run_id = %s""",
+                (run_id,),
+            )
+            predictions = pd.DataFrame(cur.fetchall(), columns=["record_id_l", "record_id_r", "decision"])
+    if predictions.empty:
+        return None
+    return sync_entity_map_to_supabase(predictions, run_id)
+
+
 def _get_redis_client():
     global _redis_client
     if not REDIS_URL:
@@ -1089,57 +1179,45 @@ def _get_redis_client():
 
 def _get_default_run_id() -> str | None:
     """
-    Run aktif = run terbaru yang benar-benar ada di data.
-    Prioritas: prediction terbaru di Supabase, lalu entity terbaru, lalu job registry.
+    Run aktif = run job terbaru yang selesai.
+    Fallback: prediksi terbaru di Supabase.
     """
+    try:
+        job = _latest_completed_job()
+        run_id = _job_run_id(job)
+        if run_id:
+            return run_id
+    except Exception:
+        pass
+
     try:
         from api.db import get_supabase_connection
 
         with get_supabase_connection() as conn:
             with conn.cursor() as cur:
-                for table, ts_col in (
-                    ("public.predictions", "updated_at"),
-                    ("public.entity_map", "updated_at"),
-                ):
-                    try:
-                        cur.execute(
-                            f"""
-                            SELECT run_id::text
-                            FROM {table}
-                            WHERE run_id IS NOT NULL
-                            ORDER BY {ts_col} DESC NULLS LAST
-                            LIMIT 1
-                            """
-                        )
-                        row = cur.fetchone()
-                        if row and row[0]:
-                            return str(row[0])
-                    except Exception:
-                        conn.rollback()
+                try:
+                    cur.execute(
+                        """
+                        SELECT run_id::text
+                        FROM public.predictions
+                        WHERE run_id IS NOT NULL
+                        ORDER BY updated_at DESC NULLS LAST
+                        LIMIT 1
+                        """
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        return str(row[0])
+                except Exception:
+                    conn.rollback()
     except Exception:
         pass
+    return None
 
-    try:
-        registry_path = JOB_REGISTRY_PATH
-        if not registry_path.exists():
-            return None
-        registry = json.loads(registry_path.read_text(encoding="utf-8"))
-        jobs = registry.get("jobs") or registry.get("datasets") or []
-        if not jobs:
-            return None
-        # job_registry.json: urutan terbaru dulu; fallback ke paling akhir.
-        ordered = sorted(
-            jobs,
-            key=lambda item: str(item.get("created_at") or item.get("started_at") or ""),
-            reverse=True,
-        )
-        latest = ordered[0] if ordered else None
-        if not latest:
-            return None
-        run_id = latest.get("run_id")
-        return str(run_id) if run_id else None
-    except Exception:
-        return None
+
+_LAST_RUN_CACHE = {"key": None, "mtime_ns": None, "df": None}
+_LAST_JOB_CACHE = {"mtime_ns": None, "job": None}
+_REVIEWED_KEYS_CACHE = {"mtime_ns": None, "keys": None}
 
 
 def invalidate_predictions_cache():
@@ -1149,6 +1227,13 @@ def invalidate_predictions_cache():
     _predictions_mtime = None
     _predictions_source = None
     _predictions_db_failed_at = 0.0
+    _LAST_RUN_CACHE["key"] = None
+    _LAST_RUN_CACHE["mtime_ns"] = None
+    _LAST_RUN_CACHE["df"] = None
+    _LAST_JOB_CACHE["mtime_ns"] = None
+    _LAST_JOB_CACHE["job"] = None
+    _REVIEWED_KEYS_CACHE["mtime_ns"] = None
+    _REVIEWED_KEYS_CACHE["keys"] = None
     client = _get_redis_client()
     if client is not None:
         try:
@@ -1424,14 +1509,12 @@ def pair_detail(id1: str, id2: str, request: Request):
     # Lookup both customer records.
     customer_index = customers.set_index("record_id", drop=False)
 
-    if id1 not in customer_index.index or id2 not in customer_index.index:
-        raise HTTPException(
-            status_code=404,
-            detail="One or both customer records were not found"
-        )
+    missing = [rid for rid in (id1, id2) if rid not in customer_index.index]
+    if missing:
+        logger.warning("Pair detail: record tidak ada di data pelanggan lokal: %s", missing)
 
-    record_a = customer_index.loc[id1]
-    record_b = customer_index.loc[id2]
+    record_a = customer_index.loc[id1] if id1 in customer_index.index else pd.Series({"record_id": id1})
+    record_b = customer_index.loc[id2] if id2 in customer_index.index else pd.Series({"record_id": id2})
 
     # Convert pandas/numpy values into JSON-safe Python values.
     def clean_value(value):
@@ -1616,6 +1699,8 @@ def pair_decision(
             audit["record_id_l"], audit["record_id_r"], decision
         )
 
+    _REVIEWED_KEYS_CACHE["mtime_ns"] = None
+    _REVIEWED_KEYS_CACHE["keys"] = None
     return JSONResponse({
         "status": "saved" if audit_result["created"] else "duplicate",
         "record_id_l": audit["record_id_l"],
@@ -1666,6 +1751,8 @@ def bulk_pair_decisions(data: dict, request: Request):
             results.append({"pair_id": pair_id, "status": payload["status"]})
         except HTTPException as exc:
             results.append({"pair_id": pair_id, "status": "error", "detail": exc.detail})
+    _REVIEWED_KEYS_CACHE["mtime_ns"] = None
+    _REVIEWED_KEYS_CACHE["keys"] = None
     return JSONResponse({"status": "completed", "total": len(results), "results": results})
 
 
@@ -2413,6 +2500,256 @@ def supabase_ingest(data: dict, request: Request):
     return JSONResponse({"status": "ingested", "dataset": dataset})
 
 
+def _safe_read_json(path: Path):
+    if not path or not Path(path).exists():
+        return None
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _file_meta(path: Path):
+    p = Path(path)
+    if not p.exists():
+        return {"path": str(p), "exists": False}
+    try:
+        stat = p.stat()
+        return {
+            "path": str(p),
+            "exists": True,
+            "size_bytes": stat.st_size,
+            "updated_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+        }
+    except Exception:
+        return {"path": str(p), "exists": False}
+
+
+def _read_jsonl_tail(path: Path, limit: int = 200):
+    p = Path(path)
+    if not p.exists():
+        return []
+    rows = []
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    continue
+    except Exception:
+        return []
+    return rows[-limit:]
+
+
+@app.get("/api/pipeline/health")
+def pipeline_health(request: Request):
+    require_api_key(request)
+    job = _latest_completed_job()
+    history = _read_jsonl_tail(OUTPUT_DIR / "incremental_history.jsonl", limit=100)
+    last_history = history[-1] if history else None
+    retrain_status = _safe_read_json(OUTPUT_DIR / "retrain_status.json") or {}
+
+    # Basic stage health from known artifacts
+    stage_defs = [
+        ("profiling", OUTPUT_DIR / "profiling_summary.json"),
+        ("standardize", OUTPUT_DIR / "upload_validation_report.json"),
+        ("predictions", PREDICTIONS_PATH),
+        ("clustering", OUTPUT_DIR / "entity_map.parquet"),
+        ("master", OUTPUT_DIR / "master_customers.parquet"),
+        ("evaluation", OUTPUT_DIR / "evaluation_report.json"),
+    ]
+    stages = []
+    for name, path in stage_defs:
+        meta = _file_meta(path)
+        stages.append({
+            "name": name,
+            "status": "ok" if meta.get("exists") else "missing",
+            **meta,
+        })
+
+    # Row counts when available
+    row_counts = {}
+    if job:
+        row_counts = {
+            "records_in": job.get("records_count", 0) or 0,
+            "pairs_scored": job.get("pairs_scored", 0) or 0,
+            "match": job.get("match_count", 0) or 0,
+            "review": job.get("review_count", 0) or 0,
+            "non_match": job.get("non_match_count", 0) or 0,
+        }
+    elif last_history:
+        row_counts = {
+            "records_in": last_history.get("rows", 0) or last_history.get("records_count", 0) or 0,
+            "pairs_scored": last_history.get("pairs_scored", 0) or 0,
+            "match": last_history.get("matches", 0) or 0,
+            "review": last_history.get("review", 0) or 0,
+            "non_match": last_history.get("non_matches", 0) or 0,
+        }
+
+    last_error = None
+    retrain_state = retrain_status.get("status") if isinstance(retrain_status, dict) else None
+    retrain_pid = retrain_status.get("pid") if isinstance(retrain_status, dict) else None
+    if retrain_state == "running" and not _retrain_process_alive(retrain_pid):
+        retrain_state = "stale"
+        last_error = "Retrain status is stale; recorded process is not running."
+    if retrain_state == "failed":
+        last_error = retrain_status.get("error")
+    if not last_error and job and str(job.get("status", "")).lower() in ("failed", "error"):
+        last_error = job.get("error") or job.get("message")
+
+    status = "unknown"
+    if retrain_state == "stale":
+        status = "stale"
+    elif retrain_state == "failed":
+        status = "failed"
+    elif job:
+        status = str(job.get("status", "unknown")).lower()
+    elif last_history:
+        status = "completed"
+
+    return JSONResponse({
+        "status": status,
+        "last_job": job,
+        "last_history": last_history,
+        "row_counts": row_counts,
+        "stages": stages,
+        "retrain": {
+            "status": retrain_state,
+            "running": retrain_state == "running",
+            "version": retrain_status.get("version"),
+            "error": retrain_status.get("error"),
+            "updated_at": retrain_status.get("updated_at") or retrain_status.get("finished_at") or retrain_status.get("started_at"),
+        },
+        "last_error": last_error,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+@app.get("/api/data/quality")
+def data_quality(request: Request):
+    require_api_key(request)
+    profiling = _safe_read_json(OUTPUT_DIR / "profiling_summary.json") or {}
+    validation = _safe_read_json(OUTPUT_DIR / "upload_validation_report.json") or {}
+
+    # Try to read profiling_report.csv for column-level issues
+    issues = []
+    report_path = OUTPUT_DIR / "profiling_report.csv"
+    if report_path.exists():
+        try:
+            report_df = pd.read_csv(report_path)
+            for _, row in report_df.head(200).iterrows():
+                col = str(row.get("column") or row.get("Column") or row.get("name") or "")
+                null_pct = row.get("null_pct") if "null_pct" in row else row.get("missing_pct")
+                dup_pct = row.get("duplicate_pct") if "duplicate_pct" in row else None
+                try:
+                    null_pct_f = float(null_pct) if null_pct is not None and pd.notna(null_pct) else None
+                except Exception:
+                    null_pct_f = None
+                try:
+                    dup_pct_f = float(dup_pct) if dup_pct is not None and pd.notna(dup_pct) else None
+                except Exception:
+                    dup_pct_f = None
+                if col and ((null_pct_f is not None and null_pct_f >= 0.2) or (dup_pct_f is not None and dup_pct_f >= 0.2)):
+                    issues.append({
+                        "column": col,
+                        "null_pct": null_pct_f,
+                        "duplicate_pct": dup_pct_f,
+                        "type": "high_null" if (null_pct_f or 0) >= (dup_pct_f or 0) else "high_duplicate",
+                    })
+        except Exception:
+            pass
+
+    # Fallback issues from summary
+    if not issues and isinstance(profiling.get("issues"), list):
+        issues = profiling.get("issues")[:20]
+
+    shape = profiling.get("shape") if isinstance(profiling.get("shape"), dict) else {}
+    summary = {
+        "rows": profiling.get("rows") or profiling.get("row_count") or shape.get("rows") or validation.get("row_count"),
+        "columns": profiling.get("column_count") or shape.get("columns") or len(profiling.get("columns", [])) or validation.get("column_count"),
+        "duplicate_rows": profiling.get("duplicate_rows") or profiling.get("duplicates"),
+        "missing_required_columns": validation.get("missing_required_columns") or validation.get("missing_columns") or [],
+        "invalid_format_count": validation.get("invalid_format_count") or validation.get("invalid_rows") or 0,
+    }
+
+    # Normalize numeric fields
+    for k in ("rows", "columns", "duplicate_rows", "invalid_format_count"):
+        v = summary.get(k)
+        try:
+            summary[k] = int(v) if v is not None and v != "" else None
+        except Exception:
+            pass
+
+    status = "unknown"
+    has_data = any(v is not None for v in [summary["rows"], summary["columns"]]) or bool(issues)
+    if has_data:
+        status = "warning" if (issues or summary.get("missing_required_columns") or (summary.get("duplicate_rows") or 0) > 0) else "ok"
+
+    return JSONResponse({
+        "status": status,
+        "summary": summary,
+        "issues": issues[:20],
+        "profiling": {
+            "available": bool(profiling),
+            "generated_at": profiling.get("generated_at") or profiling.get("timestamp"),
+            "source": str(OUTPUT_DIR / "profiling_summary.json"),
+        },
+        "validation": {
+            "available": bool(validation),
+            "generated_at": validation.get("generated_at") or validation.get("timestamp"),
+            "source": str(OUTPUT_DIR / "upload_validation_report.json"),
+        },
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+@app.get("/api/data/lineage")
+def data_lineage(request: Request):
+    require_api_key(request)
+    datasets = _safe_read_json(DATASET_REGISTRY_PATH) or {}
+    jobs = _safe_read_json(JOB_REGISTRY_PATH) or {}
+    model = _safe_read_json(MODEL_PATH) or {}
+    latest_job = _latest_completed_job()
+
+    dataset_items = datasets.get("datasets", []) if isinstance(datasets, dict) else []
+    active_dataset = None
+    if latest_job and latest_job.get("dataset_id"):
+        active_dataset = next((d for d in dataset_items if d.get("id") == latest_job.get("dataset_id")), None)
+    if not active_dataset and dataset_items:
+        active_dataset = dataset_items[0]
+
+    artifacts = []
+    for name, path in [
+        ("predictions_parquet", PREDICTIONS_PATH),
+        ("entity_map", OUTPUT_DIR / "entity_map.parquet"),
+        ("master_customers", OUTPUT_DIR / "master_customers.parquet"),
+        ("evaluation_report", OUTPUT_DIR / "evaluation_report.json"),
+        ("profiling_summary", OUTPUT_DIR / "profiling_summary.json"),
+    ]:
+        artifacts.append({"name": name, **_file_meta(path)})
+
+    return JSONResponse({
+        "active_dataset": active_dataset,
+        "latest_job": latest_job,
+        "active_model": {
+            "version": model.get("version"),
+            "path": model.get("path"),
+            "created_at": model.get("created_at"),
+            "source": str(MODEL_PATH),
+        },
+        "artifacts": artifacts,
+        "counts": {
+            "datasets": len(dataset_items),
+            "jobs": len(jobs.get("jobs", [])) if isinstance(jobs, dict) else 0,
+        },
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
 @app.get("/api/activity")
 def get_activity_feed(request: Request, limit: int = Query(15, ge=1, le=50)):
     require_api_key(request)
@@ -2477,6 +2814,89 @@ def get_activity_feed(request: Request, limit: int = Query(15, ge=1, le=50)):
 
     feed.sort(key=parse_time, reverse=True)
     return JSONResponse({"activities": feed[:limit], "total": len(feed)})
+
+
+_LOCAL_RECORD_CACHE: dict[str, dict] = {}
+
+
+def _lookup_local_records(record_ids: list[str]) -> dict[str, dict]:
+    wanted = {str(rid) for rid in record_ids if rid}
+    if not wanted:
+        return {}
+    found = {rid: _LOCAL_RECORD_CACHE[rid] for rid in wanted if rid in _LOCAL_RECORD_CACHE}
+    missing = wanted - set(found)
+    if not missing:
+        return found
+
+    data_dir = PROJECT_ROOT / "data"
+    files = sorted(data_dir.glob("raw/*.csv")) + sorted(data_dir.glob("raw/*.parquet"))
+    cols_wanted = {"record_id", "first_name", "last_name", "email", "phone_number", "phone", "address", "city", "state", "country", "dob"}
+    for path in files:
+        if not missing:
+            break
+        try:
+            if path.suffix.lower() == ".csv":
+                import pandas as pd
+                header = pd.read_csv(path, nrows=0)
+                usecols = [c for c in header.columns if c in cols_wanted or c == "record_id"]
+                if "record_id" not in usecols:
+                    continue
+                for chunk in pd.read_csv(path, usecols=usecols, chunksize=50000, dtype=str):
+                    chunk = chunk.fillna("")
+                    hit = chunk[chunk["record_id"].isin(missing)]
+                    if hit.empty:
+                        continue
+                    for row in hit.to_dict("records"):
+                        rid = str(row.get("record_id") or "")
+                        if not rid:
+                            continue
+                        rec = {
+                            "record_id": rid,
+                            "first_name": row.get("first_name", ""),
+                            "last_name": row.get("last_name", ""),
+                            "email": row.get("email", ""),
+                            "phone_number": row.get("phone_number", "") or row.get("phone", ""),
+                            "dob": row.get("dob", ""),
+                            "address": row.get("address", ""),
+                            "city": row.get("city", ""),
+                            "state": row.get("state", ""),
+                            "country": row.get("country", ""),
+                        }
+                        _LOCAL_RECORD_CACHE[rid] = rec
+                        found[rid] = rec
+                        missing.discard(rid)
+                    if not missing:
+                        break
+            elif path.suffix.lower() == ".parquet":
+                import pandas as pd
+                df = pd.read_parquet(path)
+                if "record_id" not in df.columns:
+                    continue
+                usecols = [c for c in df.columns if c in cols_wanted]
+                chunk = df[usecols].fillna("").astype(str)
+                hit = chunk[chunk["record_id"].isin(missing)]
+                for row in hit.to_dict("records"):
+                    rid = str(row.get("record_id") or "")
+                    if not rid:
+                        continue
+                    rec = {
+                        "record_id": rid,
+                        "first_name": row.get("first_name", ""),
+                        "last_name": row.get("last_name", ""),
+                        "email": row.get("email", ""),
+                        "phone_number": row.get("phone_number", "") or row.get("phone", ""),
+                        "dob": row.get("dob", ""),
+                        "address": row.get("address", ""),
+                        "city": row.get("city", ""),
+                        "state": row.get("state", ""),
+                        "country": row.get("country", ""),
+                    }
+                    _LOCAL_RECORD_CACHE[rid] = rec
+                    found[rid] = rec
+                    missing.discard(rid)
+        except Exception:
+            continue
+    return found
 
 
 @app.get("/api/supabase/entities")
@@ -2593,6 +3013,21 @@ def supabase_entities(
             d["updated_at"] = d["updated_at"].isoformat() if d["updated_at"] else None
             records.append(d)
 
+        missing_ids = [
+            d.get("master_record_id")
+            for d in records
+            if d.get("master_record_id") and not any(d.get(k) for k in ("first_name", "last_name", "email", "phone_number", "city"))
+        ]
+        local = _lookup_local_records(missing_ids)
+        for d in records:
+            rid = d.get("master_record_id")
+            src = local.get(str(rid)) if rid else None
+            if not src:
+                continue
+            for k in ("first_name", "last_name", "email", "phone_number", "city"):
+                if not d.get(k):
+                    d[k] = src.get(k) or d.get(k)
+
         return JSONResponse({
             "entities": records,
             "total": len(records),
@@ -2666,9 +3101,43 @@ def supabase_entity_members(entity_id: str, request: Request, run_id: str = Quer
             d["dob"] = d["dob"].isoformat() if d["dob"] else None
             records.append(d)
 
+        missing_ids = [
+            d.get("record_id")
+            for d in records
+            if d.get("record_id") and not any(d.get(k) for k in ("first_name", "last_name", "email", "phone_number", "city", "address"))
+        ]
+        local = _lookup_local_records(missing_ids)
+        for d in records:
+            src = local.get(str(d.get("record_id") or ""))
+            if not src:
+                continue
+            for k in ("first_name", "last_name", "email", "phone_number", "dob", "address", "city", "state", "country"):
+                if not d.get(k):
+                    d[k] = src.get(k) or d.get(k)
+
         return JSONResponse({"entity_id": entity_id, "members": records, "total": len(records)})
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Failed to fetch entity members: {type(exc).__name__}: {exc}")
+
+
+@app.post("/api/entity-map/rebuild")
+def rebuild_entity_map(request: Request, run_id: str = Query(None)):
+    """Rebuild entity_map and entity_membership from MATCH predictions for a given run_id.
+    
+    This re-derives the entity clusters from the latest prediction pairs (MATCH decision),
+    replacing any previously built entity map. Useful after a new SPLINK run completes.
+    """
+    require_api_key(request)
+    target_run = run_id or _get_default_run_id()
+    if not target_run:
+        raise HTTPException(
+            status_code=400,
+            detail="No run_id specified and no default run found. Provide run_id parameter.",
+        )
+    result = build_entity_map_from_run(target_run)
+    if result is None:
+        raise HTTPException(status_code=404, detail="No predictions found for run_id")
+    return JSONResponse({"status": "rebuilt", "run_id": target_run, **result})
 
 
 @app.get("/api/supabase/conflicts")
@@ -3117,6 +3586,7 @@ def write_job_output(predictions, job_id, destination):
 
     if destination["type"] == "supabase":
         persist_predictions_to_supabase(predictions)
+    invalidate_predictions_cache()
     return {
         "destination_id": destination["id"],
         "destination_name": destination["name"],
@@ -3218,8 +3688,9 @@ def create_job(request: Request, data: dict):
         _predictions_source = "parquet"
         try:
             sync_predictions_to_supabase(pred_df, run_id=run_id)
+            sync_entity_map_to_supabase(pred_df, run_id=run_id)
         except Exception as exc:
-            logger.warning("Could not sync new run predictions to Supabase: %s", exc)
+            logger.warning("Could not sync new run output to Supabase: %s", exc)
 
         PROCESSED_DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
         std_df.to_parquet(PROCESSED_DATA_PATH, index=False)
@@ -3641,14 +4112,37 @@ except Exception:
     _JOBS = []
 
 
+def _job_run_id(job):
+    if not job:
+        return None
+    run_id = job.get("run_id")
+    if run_id:
+        return str(run_id)
+    job_id = job.get("id")
+    if job_id:
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"nexus-run:{job_id}"))
+    return None
+
+
 def _latest_completed_job():
     """Baca job Completed terbaru langsung dari registry (selalu segar)."""
     try:
         if _JOB_REGISTRY_PATH and __import__("os").path.exists(_JOB_REGISTRY_PATH):
+            mtime_ns = __import__("os").stat(_JOB_REGISTRY_PATH).st_mtime_ns
+            if _LAST_JOB_CACHE["mtime_ns"] == mtime_ns and _LAST_JOB_CACHE["job"] is not None:
+                return _LAST_JOB_CACHE["job"]
             registry = json.loads(open(_JOB_REGISTRY_PATH, encoding="utf-8").read())
             for job in registry.get("jobs", []):
                 if job.get("status") == "Completed":
+                    if not job.get("run_id"):
+                        derived = _job_run_id(job)
+                        if derived:
+                            job = {**job, "run_id": derived}
+                    _LAST_JOB_CACHE["mtime_ns"] = mtime_ns
+                    _LAST_JOB_CACHE["job"] = job
                     return job
+            _LAST_JOB_CACHE["mtime_ns"] = mtime_ns
+            _LAST_JOB_CACHE["job"] = None
     except Exception:
         pass
     return None
@@ -3666,7 +4160,15 @@ def _load_last_run_predictions():
     if not path.exists():
         return None
     try:
-        return pd.read_parquet(path)
+        mtime_ns = path.stat().st_mtime_ns
+        cache_key = str(path)
+        if _LAST_RUN_CACHE["key"] == cache_key and _LAST_RUN_CACHE["mtime_ns"] == mtime_ns and _LAST_RUN_CACHE["df"] is not None:
+            return _LAST_RUN_CACHE["df"]
+        df = pd.read_parquet(path)
+        _LAST_RUN_CACHE["key"] = cache_key
+        _LAST_RUN_CACHE["mtime_ns"] = mtime_ns
+        _LAST_RUN_CACHE["df"] = df
+        return df
     except Exception:
         return None
 
@@ -3691,17 +4193,21 @@ def stats():
             "timestamp": pd.Timestamp.now("UTC").isoformat(),
             "last_run_pairs_scored": last_pairs,
             "last_run_records": last_records,
+            "run_id": (job or {}).get("run_id"),
         })
 
     review_df = df[df["decision"] == "REVIEW"]
-    review_count = int(len(review_df))
+    review_total = int(len(review_df))
+    review_count = review_total
+    review_already_decided = 0
     try:
         reviewed_keys = get_reviewed_pair_keys()
-        if reviewed_keys:
+        if reviewed_keys and review_total > 0:
             review_count = int(sum(
                 _gold_pair_key(l, r) not in reviewed_keys
                 for l, r in zip(review_df["record_id_l"], review_df["record_id_r"])
             ))
+            review_already_decided = review_total - review_count
     except Exception:
         pass
 
@@ -3710,11 +4216,13 @@ def stats():
         "total_pairs": len(df),
         "matches": int(len(df[df["decision"] == "MATCH"])),
         "review": review_count,
+        "review_already_decided": review_already_decided,
         "non_matches": int(len(df[df["decision"] == "NON_MATCH"])),
         "avg_probability": float(avg_probability) if pd.notna(avg_probability) else 0.0,
         "timestamp": pd.Timestamp.now("UTC").isoformat(),
         "last_run_pairs_scored": last_pairs,
         "last_run_records": last_records,
+        "run_id": (job or {}).get("run_id"),
     })
 
 
@@ -4035,6 +4543,79 @@ def evaluation_metrics(request: Request):
             "monitoring": monitoring,
             "timestamp": pd.Timestamp.now("UTC").isoformat(),
         })
+
+
+@app.get("/api/ml/health")
+def ml_health(request: Request):
+    require_api_key(request)
+    latest = _safe_read_json(MODEL_PATH) or {}
+    version = latest.get("version")
+    model_dir = PROJECT_ROOT / "models" / version if version else None
+    metadata = _safe_read_json(model_dir / "metadata.json") if model_dir else None
+    thresholds = _safe_read_json(model_dir / "thresholds.json") if model_dir else None
+    evaluation = _safe_read_json(OUTPUT_DIR / "evaluation_report.json") or {}
+    try:
+        current_eval = json.loads(evaluation_metrics(request).body)
+    except Exception:
+        current_eval = {"status": "unavailable", "evaluation_samples": 0}
+
+    trained_at = (metadata or {}).get("created_at") or latest.get("created_at")
+    age_days = None
+    if trained_at:
+        try:
+            parsed = datetime.fromisoformat(str(trained_at).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            age_days = max(0, (datetime.now(timezone.utc) - parsed).total_seconds() / 86400)
+        except (TypeError, ValueError):
+            pass
+
+    metrics = {
+        key: current_eval.get(key)
+        for key in ("precision", "recall", "f1", "evaluation_samples")
+    }
+    evidence = evaluation.get("decision", {}).get("gold_comparison", {})
+    reviewed_pairs = evidence.get("reviewed_pairs")
+    positives = evidence.get("positives")
+    representative = bool(evidence) and reviewed_pairs >= 100 and positives >= 30
+
+    alerts = []
+    if current_eval.get("status") != "evaluated":
+        alerts.append({"severity": "warning", "code": "evaluation_unavailable", "message": current_eval.get("detail", "Evaluasi gold belum tersedia.")})
+    elif not representative:
+        alerts.append({"severity": "warning", "code": "evaluation_limited", "message": "Metrik hanya indikasi: label gold terbatas/tidak representatif."})
+    if not version:
+        alerts.append({"severity": "critical", "code": "no_active_model", "message": "Model aktif belum tersedia."})
+    if age_days is not None and age_days > 7:
+        alerts.append({"severity": "warning", "code": "stale_model", "message": f"Model berumur {age_days:.1f} hari."})
+    if metrics.get("recall") is not None and metrics["recall"] < 0.95:
+        alerts.append({"severity": "critical", "code": "low_recall", "message": "Recall di bawah 0.95."})
+    if metrics.get("precision") is not None and metrics["precision"] < 0.90:
+        alerts.append({"severity": "warning", "code": "low_precision", "message": "Precision di bawah 0.90."})
+
+    return JSONResponse({
+        "status": "warning" if alerts else ("healthy" if version else "unavailable"),
+        "model": {
+            "version": version,
+            "trained_at": trained_at,
+            "age_days": round(age_days, 2) if age_days is not None else None,
+            "input_rows": (metadata or {}).get("input_rows"),
+            "pairs_scored": (metadata or {}).get("pairs_scored"),
+            "runtime_seconds": (metadata or {}).get("runtime_seconds"),
+            "splink_version": (metadata or {}).get("splink_version"),
+        },
+        "thresholds": thresholds or {},
+        "metrics": metrics,
+        "alerts": alerts,
+        "evaluation_status": current_eval.get("status", "unavailable"),
+        "evaluation_evidence": {
+            "reviewed_pairs": reviewed_pairs,
+            "positives": positives,
+            "representative": representative,
+            "caveat": evidence.get("note"),
+        },
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    })
 
 
 @app.get("/api/predictions")
@@ -4409,23 +4990,56 @@ def model_versions(request: Request):
     return JSONResponse(list_versions())
 
 
-RETRAIN_STATUS_PATH = OUTPUT_DIR / "retrain_status.json"
+def _retrain_status_path() -> Path:
+    # Hitung saat dipanggil agar selalu mengikuti OUTPUT_DIR aktif (bukan konstanta
+    # module-level yang bisa salah arah saat OUTPUT_DIR diganti).
+    return OUTPUT_DIR / "retrain_status.json"
 
 
 def _write_retrain_status(payload: dict) -> None:
-    RETRAIN_STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = RETRAIN_STATUS_PATH.with_suffix(".json.tmp")
+    path = _retrain_status_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
-    os.replace(tmp, RETRAIN_STATUS_PATH)
+    os.replace(tmp, path)
 
 
 def _read_retrain_status() -> dict:
-    if not RETRAIN_STATUS_PATH.exists():
+    path = _retrain_status_path()
+    if not path.exists():
         return {"status": "idle"}
     try:
-        return json.loads(RETRAIN_STATUS_PATH.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {"status": "unknown", "detail": "Status retrain tidak bisa dibaca."}
+
+
+def _retrain_process_alive(pid) -> bool:
+    """True kalau pid masih hidup; False kalau mati atau tidak valid."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        # Proses ada tapi tidak boleh diakses -> anggap hidup.
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _retrain_running_state(status: dict) -> tuple[bool, dict]:
+    """(running, status). Menandai stale kalau status 'running' tapi pid sudah mati."""
+    status = dict(status or {})
+    if status.get("status") == "running" and not _retrain_process_alive(status.get("pid")):
+        status["status"] = "stale"
+        status["error"] = status.get("error") or "Proses retrain sudah mati (status basi)."
+    running = bool(pipeline_locked()) or status.get("status") == "running"
+    return running, status
 
 
 @app.post("/api/model/retrain")
@@ -4497,11 +5111,11 @@ def retrain_log(request: Request, offset: int = 0):
     require_api_key(request)
     log_path = OUTPUT_DIR / "retrain.log"
     status = _read_retrain_status()
+    running, status = _retrain_running_state(status)
     if not log_path.exists():
         return JSONResponse({"text": "", "size": 0, "running": False, "status": status})
     data = log_path.read_bytes()
     chunk = data[max(0, offset):].decode("utf-8", errors="replace")
-    running = bool(pipeline_locked()) or status.get("status") == "running"
     return JSONResponse({"text": chunk, "size": len(data), "running": running, "status": status})
 
 
@@ -4510,7 +5124,8 @@ def retrain_status(request: Request):
     """Status retrain terakhir untuk polling UI."""
     require_api_key(request)
     status = _read_retrain_status()
-    status["running"] = bool(pipeline_locked()) or status.get("status") == "running"
+    running, status = _retrain_running_state(status)
+    status["running"] = running
     return JSONResponse(status)
 
 

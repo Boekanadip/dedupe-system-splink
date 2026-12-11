@@ -1,26 +1,39 @@
-import urllib.request
 import json
+import os
 import time
+import urllib.request
 
-PROXY_URL = 'http://localhost:5174'
+BASE_URL = os.environ.get("NEXUS_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+API_KEY = os.environ.get("NEXUS_API_KEY", "nexus-local-development-key")
 
-def test_endpoint(name, path, method='GET', body=None):
-    url = f"{PROXY_URL}{path}"
-    headers = {'Content-Type': 'application/json'}
-    data = json.dumps(body).encode('utf-8') if body else None
+
+def test_endpoint(name, path, method="GET", body=None):
+    url = f"{BASE_URL}{path}"
+    headers = {"Content-Type": "application/json", "x-api-key": API_KEY}
+    data = json.dumps(body).encode("utf-8") if body else None
     t0 = time.time()
     try:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             elapsed = (time.time() - t0) * 1000
-            if path == '/api/download':
+            if path == "/api/download":
                 chunk = resp.read(2048)
-                return {'endpoint': name, 'path': path, 'status': resp.status, 'ms': round(elapsed, 1), 'data': f"Stream chunk read: {len(chunk)} bytes"}
+                return {
+                    "endpoint": name,
+                    "path": path,
+                    "status": resp.status,
+                    "ms": round(elapsed, 1),
+                    "data": f"Stream chunk read: {len(chunk)} bytes",
+                }
             res_body = resp.read()
-            parsed = json.loads(res_body) if resp.headers.get_content_type() == 'application/json' else f"{len(res_body)} bytes"
-            return {'endpoint': name, 'path': path, 'status': resp.status, 'ms': round(elapsed, 1), 'data': parsed}
+            parsed = (
+                json.loads(res_body)
+                if "application/json" in (resp.headers.get("Content-Type") or "")
+                else f"{len(res_body)} bytes"
+            )
+            return {"endpoint": name, "path": path, "status": resp.status, "ms": round(elapsed, 1), "data": parsed}
     except Exception as e:
-        return {'endpoint': name, 'path': path, 'error': str(e)}
+        return {"endpoint": name, "path": path, "error": str(e)}
 
 print("\n=== 1. SIMULASI STREAM POLLING DASHBOARD (INTERVAL SEPERTI USER DI BROWSER) ===")
 for cycle in range(1, 4):
