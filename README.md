@@ -1,10 +1,8 @@
 # CRM Entity Resolution dengan Splink
 
-Sistem menemukan kemungkinan duplikasi customer melalui **probabilistic record linkage** (Splink). Dua antarmuka tersedia: **React dashboard + FastAPI** sebagai UI operasional utama, dan **Streamlit** sebagai alat analisis untuk data scientist.
+Sistem ini menemukan kemungkinan duplikasi customer melalui **probabilistic record linkage** (Splink). Tersedia dua antarmuka: **React dashboard + FastAPI** sebagai UI operasional utama, dan **Streamlit** sebagai alat analisis untuk data scientist.
 
 > Status: prototype/demo lokal. `MATCH` adalah hasil model, bukan kebenaran yang sudah diverifikasi. `REVIEW` tetap perlu diperiksa manusia.
-
----
 
 ## Antarmuka
 
@@ -21,16 +19,14 @@ Sistem menemukan kemungkinan duplikasi customer melalui **probabilistic record l
 | Retrain dari UI | `POST /api/model/retrain` (melalui UI Model registry) | `python -m src.run_all` (dari halaman Retrain) |
 | Rollback model | `POST /api/model/rollback` (melalui UI Model registry) | Klik di halaman Retrain |
 
----
-
 ## Menjalankan aplikasi
 
-### requirements
+### Persyaratan
 
 - Python 3.11+
 - Dependensi pada `requirements.txt`
-- Dataset CSV dengan minimal sementara`record_id`, `first_name`, `last_name`. ke depannya bisa dilakukan penyesuaian.
-- Docker hanya diperlukan untuk fitur PostgreSQL/database lokal. Analisis CSV/Supabase wajib tes dengan database.
+- Dataset CSV dengan minimal kolom `record_id`, `first_name`, `last_name` (bisa disesuaikan di tahap berikutnya).
+- Docker hanya diperlukan untuk fitur PostgreSQL lokal. Pengujian analisis CSV/Supabase tetap memerlukan koneksi database.
 - `.env` di root berisi konfigurasi backend dari `.env.example`; jangan commit file `.env`.
 - Supabase Auth/API perlu `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, dan UUID pengguna yang diizinkan pada `NEXUS_ALLOWED_USER_IDS` saat di-host.
 - Untuk development lokal, `NEXUS_LOCAL_DEV_AUTH=true` membolehkan request tanpa login hanya dari loopback.
@@ -65,7 +61,7 @@ Buka `http://localhost:5174`.
 **Catatan:**
 - Vite proxy meneruskan semua request `/api/*` dan `/health` ke `http://localhost:8000`.
 - UI tidak meminta login. Dalam development lokal, backend mengizinkan loopback hanya bila `NEXUS_LOCAL_DEV_AUTH=true`; akses dari host lain tetap memerlukan bearer token Supabase dan allowlist UUID. Jangan aktifkan bypass lokal saat deployment.
-- Jika Supabase tidak dikonfigurasi, endpoint Supabase balas 503 — fitur lokal tetap jalan.
+- Jika Supabase tidak dikonfigurasi, endpoint Supabase akan membalas 503, sedangkan fitur lokal tetap berjalan.
 - Persistensi review memerlukan migrasi `supabase/migrations/20260705000000_nexus_review_decision_audit.sql` dan `supabase/migrations/20261202000000_drop_dedup_outputs_customer_fks.sql`.
 - Buat kunci Fernet untuk profil PostgreSQL dengan `.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` dan simpan hasilnya pada `NEXUS_CONNECTION_ENCRYPTION_KEY`.
 
@@ -77,8 +73,6 @@ streamlit run app.py
 ```
 
 Buka `http://localhost:8501`. Gunakan `app.py` sebagai entrypoint.
-
----
 
 ## Cara memakai React Dashboard
 
@@ -92,8 +86,6 @@ Buka `http://localhost:8501`. Gunakan `app.py` sebagai entrypoint.
 
 > Artefak hasil per job tersimpan di `outputs/jobs/<job-id>/`. File ringkasan `outputs/splink_predictions.parquet` tetap mencerminkan job terbaru.
 
----
-
 ## Cara memakai Streamlit
 
 1. Buka **Upload**. Pilih file CSV.
@@ -101,8 +93,6 @@ Buka `http://localhost:8501`. Gunakan `app.py` sebagai entrypoint.
 3. Pilih kolom pembanding. Klik **Analisis batch**.
 4. Buka **Ringkasan**, **Kesenjangan**, **Antrean**, **Pemeriksaan**, **Data Master** sesuai kebutuhan.
 5. **Retrain**: klik **Retrain** di halaman model. Jalankan `python -m src.run_all` sebagai proses background. Tunggu selesai lalu refresh.
-
----
 
 ## Retraining Model (React)
 
@@ -129,8 +119,6 @@ Endpoint:
 
 Retrain dijalankan sebagai proses `subprocess` dengan log di `outputs/retrain.log`.
 
----
-
 ## Arti status
 
 - **MATCH / Digabung**: model menilai dua record kemungkinan besar berasal dari entitas yang sama.
@@ -138,8 +126,6 @@ Retrain dijalankan sebagai proses `subprocess` dengan log di `outputs/retrain.lo
 - **NON_MATCH / Berbeda**: model menilai dua record kemungkinan berasal dari entitas berbeda.
 
 `record_id` adalah ID setiap baris. `customer_id` adalah ID dari sistem sumber. `entity_id` adalah ID kelompok hasil resolusi.
-
----
 
 ## Alur di belakang layar
 
@@ -180,7 +166,7 @@ Evaluasi bermakna membutuhkan label manual, kasus typo, perubahan email/telepon/
 |---|---|---|
 | `docs/experiments/threshold_035_vs_084.md` | tim teknis | Hipotesis, setup, hasil, keterbatasan, langkah lanjut ambang MATCH 0.84 vs 0.35 |
 | `docs/experiments/evidence/threshold_eval_2026-12-07.json` | audit | Angka mentah, sumber, dan daftar kontradiksi dokumen lama |
-| `docs/stakeholders/ringkasan_threshold.md` |  | Ringkasan keputusan |
+| `docs/stakeholders/ringkasan_threshold.md` | pemangku kepentingan | Ringkasan keputusan |
 
 Ringkasnya: menurunkan ambang MATCH ke 0.35 menaikkan recall 5,3 poin pada gold yang
 tercakup prediksi aktif, tetapi default belum diubah karena gold dipilih berdasarkan
@@ -190,10 +176,10 @@ bagian "Kenapa angka dokumen lain berbeda".
 
 ## Dokumentasi
 
-- `docs/README.md` — indeks dokumentasi dan aturan membaca hasil.
-- `docs/dashboard/README.md` — arsitektur dashboard, endpoint, status data, batasan.
-- `docs/experiments/threshold_035_vs_084.md` — eksperimen utama threshold.
-- `docs/stakeholders/ringkasan_threshold.md` — narasi pemangku kepentingan.
+- `docs/README.md`: indeks dokumentasi dan aturan membaca hasil.
+- `docs/dashboard/README.md`: arsitektur dashboard, endpoint, status data, dan batasan.
+- `docs/experiments/threshold_035_vs_084.md`: eksperimen utama threshold.
+- `docs/stakeholders/ringkasan_threshold.md`: narasi pemangku kepentingan.
 
 ## Struktur utama
 
