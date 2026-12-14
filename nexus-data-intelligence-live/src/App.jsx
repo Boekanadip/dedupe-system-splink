@@ -360,17 +360,6 @@ function ActivityTrendChart({ points = [], interval }) {
               strokeLinejoin="round"
               vectorEffect="non-scaling-stroke"
             />
-
-            {/* Active point */}
-            <circle
-              cx={activePoint.x}
-              cy={activePoint.y}
-              r="5.5"
-              fill="var(--background-secondary)"
-              stroke="var(--chart-line)"
-              strokeWidth="2.5"
-              vectorEffect="non-scaling-stroke"
-            />
           </svg>
 
           {/* Interactive points */}
@@ -630,6 +619,8 @@ function App() {
   const [conflictSavingId, setConflictSavingId] = useState('')
   const [conflictsError, setConflictsError] = useState('')
   const [entityTab, setEntityTab] = useState('clusters')
+  const [entityPage, setEntityPage] = useState(1)
+  const entityPageSize = 10
   const [entitiesLoading, setEntitiesLoading] = useState(false)
   const [evaluation, setEvaluation] = useState(null)
   const [evaluationLoading, setEvaluationLoading] = useState(false)
@@ -656,7 +647,7 @@ function App() {
 
   
   useEffect(() => {
-    const refreshData = async () => {
+    const refreshData = async (silent = false) => {
       try {
         if (activePage === 'dashboard' || activePage === 'analytics') {
           const stats = await dedupApi.getStats()
@@ -680,7 +671,7 @@ function App() {
         }
 
         if (activePage === 'processing' || activePage === 'history') {
-          loadRuns(1, false)
+          loadRuns(1, false, silent)
         }
 
         if (activePage === 'models') {
@@ -743,7 +734,7 @@ function App() {
 
     refreshData()
 
-    const id = setInterval(refreshData, 5000)
+    const id = setInterval(() => refreshData(true), 5000)
 
     return () => clearInterval(id)
   }, [ activePage, selectedReview, reviewDecisionFilter, retrainStatus, refreshTick, settingsDirty, settingsSaving])
@@ -791,11 +782,11 @@ function App() {
       setSettingsLoading(false);
     }
   };
-  const loadRuns = async (page = 1, append = false) => {
+  const loadRuns = async (page = 1, append = false, silent = false) => {
     const requestId = ++runRegistryRequest.current
-    setRunRegistryLoading(true)
+    if (!silent) setRunRegistryLoading(true)
     setRunRegistryError('')
-    if (!append) setRuns([])
+    if (!append && !silent) setRuns([])
     try {
       const payload = await dedupApi.getJobs(page, 50)
       if (requestId !== runRegistryRequest.current) return
@@ -822,11 +813,13 @@ function App() {
       setRunRegistryPage(page)
     } catch (error) {
       if (requestId === runRegistryRequest.current) {
-        setRunRegistryError(error.message || 'Failed to load job registry')
-        setRuns([])
+        if (!silent) {
+          setRunRegistryError(error.message || 'Failed to load job registry')
+          setRuns([])
+        }
       }
     } finally {
-      if (requestId === runRegistryRequest.current) setRunRegistryLoading(false)
+      if (!silent && requestId === runRegistryRequest.current) setRunRegistryLoading(false)
     }
   }
   const loadReviewHistory = async (page = 1, append = false) => {
@@ -1708,6 +1701,8 @@ const loadLive = async () => {
                 <label className="chart-range">
                   <span className="sr-only">Activity period</span>
                   <select
+                    id="activity-period-select"
+                    name="activityPeriod"
                     value={trendRange}
                     onChange={(event) => setTrendRange(event.target.value)}
                   >
@@ -2962,7 +2957,11 @@ const loadLive = async () => {
     </>
   )
 
-  const renderEntities = () => (
+  const renderEntities = () => {
+    const start = (entityPage - 1) * entityPageSize
+    const end = start + entityPageSize
+    const pagedEntities = clusterEntities.slice(start, end)
+    return (
     <>
       <PageHeader
         title={meta[0]}
@@ -3011,7 +3010,7 @@ const loadLive = async () => {
           )}
           {entityTab === 'clusters' ? (
             <div className="pair-list">
-              {clusterEntities.map(ent => (
+              {pagedEntities.map(ent => (
                 <button
                   type="button"
                   key={ent.entity_id}
@@ -3032,6 +3031,27 @@ const loadLive = async () => {
                   </div>
                 </button>
               ))}
+              {clusterEntities.length > entityPageSize && (
+                <div className="activity-page-nav">
+                  <button
+                    type="button"
+                    aria-label="Entitas sebelumnya"
+                    disabled={entityPage === 1}
+                    onClick={() => setEntityPage((p) => Math.max(1, p - 1))}
+                  >
+                    <ChevronLeft size={15} />
+                  </button>
+                  <small>{entityPage}/{Math.max(1, Math.ceil(clusterEntities.length / entityPageSize))}</small>
+                  <button
+                    type="button"
+                    aria-label="Entitas berikutnya"
+                    disabled={entityPage >= Math.max(1, Math.ceil(clusterEntities.length / entityPageSize))}
+                    onClick={() => setEntityPage((p) => Math.min(Math.max(1, Math.ceil(clusterEntities.length / entityPageSize)), p + 1))}
+                  >
+                    <ChevronRight size={15} />
+                  </button>
+                </div>
+              )}
               {entities.length > 0 && entitySummary.total_clusters > entities.length && (
                 <div className="empty-state small-empty">
                   <SearchX size={22}/>
@@ -3168,6 +3188,7 @@ const loadLive = async () => {
       </div>
     </>
   )
+  }
 
   const renderHistory = () => (
     <>
@@ -3343,7 +3364,9 @@ const loadLive = async () => {
                   label: "Created",
                   className: "model-col-created",
                   render: (version) =>
-                    new Date(version.created_at || 0).toLocaleString("id-ID"),
+                    version.created_at
+                      ? new Date(version.created_at).toLocaleString("id-ID")
+                      : "—",
                 },
                 {
                   key: "scope",
@@ -4165,6 +4188,8 @@ const loadLive = async () => {
               <div className="global-search">
                 <Search size={15} />
                 <input
+                  id="global-search-input"
+                  name="globalSearch"
                   aria-label="Search workspace and record pairs"
                   value={globalSearch}
                   onChange={(event) => setGlobalSearch(event.target.value)}
@@ -4417,7 +4442,6 @@ const loadLive = async () => {
           </div>
         </div>
       )}
-      }
     </div>
   );
 }
