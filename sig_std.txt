@@ -1,0 +1,100 @@
+def add_record_id(
+    df: pd.DataFrame, start_index: int = 0
+) -> pd.DataFrame:
+    df = df.copy()
+    if SOURCE_RECORD_ID_COLUMN and SOURCE_RECORD_ID_COLUMN in df.columns and df[SOURCE_RECORD_ID_COLUMN].is_unique:
+        df.insert(0, "record_id", df[SOURCE_RECORD_ID_COLUMN].astype(str).map(lambda x: f"src_{x}"))
+        return df
+
+    if "record_id" not in df.columns:
+        df.insert(
+            0,
+            "record_id",
+            [
+                f"rec_{i:06d}"
+                for i in range(start_index + 1, start_index + len(df) + 1)
+            ],
+        )
+    return df
+
+def standardize(
+    df: pd.DataFrame,
+    date_order: str | None = None,
+    evidence: dict | None = None,
+    start_index: int = 0,
+) -> pd.DataFrame:
+    df = add_record_id(df, start_index=start_index)
+    text_fields = ["first_name", "last_name", "address", "city", "state", "country"]
+    for canonical in text_fields:
+        source = COLUMN_MAP[canonical]
+        if source in df:
+            # Fold leet hanya untuk nama. Alamat berisi angka ("no. 3") dan
+            # akan rusak bila 3->e diterapkan di sana.
+            mapper = (
+                normalize_person_name
+                if canonical in _PERSON_NAME_FIELDS
+                else normalize_name
+            )
+            df[f"{canonical}_std"] = df[source].map(mapper)
+
+    source = COLUMN_MAP["email"]
+    if source in df:
+        df["email_std"] = df[source].map(normalize_email)
+
+    # Canonicalisasi alias telepon sebelum standardisasi. Sumber berbeda pernah
+    # memakai `phone` atau `phone_number`; pipeline selalu menghasilkan phone_std.
+    phone_source = next((c for c in (COLUMN_MAP["phone"], "phone", "phone_number") if c in df), None)
+    if phone_source is not None:
+        # Pastikan tipe konsisten (hindari mixed float/object saat simpan parquet)
+        if df[phone_source].dtype != object and not pd.api.types.is_string_dtype(df[phone_source]):
+            df[phone_source] = df[phone_source].astype("object")
+        df[phone_source] = df[phone_source].where(df[phone_source].notna(), None)
+        df["phone_std"] = df[phone_source].map(normalize_phone)
+    else:
+        # Kolom opsional: tetap hadir agar blocking/model tidak gagal saat sumber
+        # tertentu tidak menyediakan telepon.
+        df["phone_std"] = pd.NA
+    date_evidence: dict[str, dict] = {}
+    for canonical in ("dob", "signup_date"):
+        source = COLUMN_MAP[canonical]
+        if source not in df:
+            continue
+        dayfirst, ev = resolve_dayfirst(df[source], source, date_order)
+        ev["day_first"] = dayfirst
+        date_evidence[canonical] = ev
+        df[f"{canonical}_std"] = df[source].map(lambda v: normalize_date(v, dayfirst))
+
+    source = COLUMN_MAP["device_ids"]
+    if source not in df and DEVICE_ID_ALIASES:
+        source = next((alt for alt in DEVICE_ID_ALIASES if alt in df), source)
+    if source in df:
+        df["device_ids_std"] = df[source].map(normalize_device_ids)
+
+    out = add_blocking_keys(df)
+    # Coerce kolom object campuran agar parquet stabil (hindari mixed float/object di parquet)
+    for col in out.columns:
+        if col == "record_id":
+            continue
+        if out[col].dtype == object:
+            try:
+                if out[col].map(lambda x: isinstance(x, float)).any():
+                    out[col] = out[col].map(
+                        lambda x: None
+                        if isinstance(x, float) and pd.isna(x)
+                        else (
+                            str(x)
+                            if isinstance(x, (int, float)) and not isinstance(x, bool) and pd.notna(x)
+                            else x
+                        )
+                    )
+            except Exception:
+                pass
+    # Pastikan record_id selalu terisi (kunci identitas pipeline)
+    if "record_id" in out.columns and out["record_id"].isna().any():
+        mask = out["record_id"].isna()
+        out.loc[mask, "record_id"] = [f"rec_{i+1:06d}" for i in out.index[mask]]
+    if "record_id" in out.columns:
+        out["record_id"] = out["record_id"].astype(str)
+    if evidence is not None:
+        evidence.update(date_evidence)
+    return out

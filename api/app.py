@@ -175,7 +175,8 @@ PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.parquet"
 EVALUATION_PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.csv"
 GOLD_LABELS_PATH = PROJECT_ROOT / "data" / "labels" / "nexus_gold_labels.csv"
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()
-PREDICTIONS_FULL_SOURCE = os.environ.get("PREDICTIONS_FULL_SOURCE", "parquet").strip().lower()
+# Default supabase: aplikasi tidak bergantung file lokal. Set "parquet" untuk mode lokal.
+PREDICTIONS_FULL_SOURCE = os.environ.get("PREDICTIONS_FULL_SOURCE", "supabase").strip().lower()
 PREDICTIONS_CACHE_KEY = "nexus:predictions:latest"
 PREDICTIONS_CACHE_TTL = int(os.environ.get("PREDICTIONS_CACHE_TTL", "300"))
 MODEL_PATH = PROJECT_ROOT / "models" / "latest.json"
@@ -626,7 +627,7 @@ def get_reviewed_pair_keys():
     return keys
 
 
-def read_job_registry():
+def _read_job_registry_local():
     if not JOB_REGISTRY_PATH.exists():
         return {"jobs": []}
     try:
@@ -637,15 +638,72 @@ def read_job_registry():
         return {"jobs": []}
 
 
-def write_job_registry(registry):
-    """Tulis job registry secara atomik agar file tidak korup saat run bersamaan."""
-    import json
-    with JOB_REGISTRY_LOCK:
-        JOB_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = JOB_REGISTRY_PATH.with_suffix(".tmp.json")
-        tmp.write_text(json.dumps(registry, indent=2), encoding="utf-8")
-        os.replace(tmp, JOB_REGISTRY_PATH)
+def read_job_registry():
+    # Utama: Supabase. Fallback: file lokal.
+    try:
+        from api.db import get_supabase_connection
+        with get_supabase_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT payload FROM public.job_registry
+                    ORDER BY updated_at DESC NULLS LAST, job_id DESC
+                    """
+                )
+                rows = cur.fetchall()
+        jobs = []
+        for row in rows:
+            payload = row[0]
+            if isinstance(payload, str):
+                import json as _json
+                payload = _json.loads(payload)
+            if isinstance(payload, dict):
+                jobs.append(payload)
+        if jobs:
+            return {"jobs": jobs}
+    except Exception as exc:
+        logger.debug("Job registry Supabase unavailable, using local fallback: %s", exc)
+    return _read_job_registry_local()
 
+
+def write_job_registry(registry):
+    """Simpan job registry. Utama: Supabase. File lokal: cache opsional."""
+    import json
+    jobs = (registry or {}).get("jobs", []) if isinstance(registry, dict) else []
+    with JOB_REGISTRY_LOCK:
+        # Utama: Supabase
+        try:
+            from api.db import get_supabase_connection
+            with get_supabase_connection() as conn:
+                with conn:
+                    with conn.cursor() as cur:
+                        for job in jobs:
+                            if not isinstance(job, dict):
+                                continue
+                            job_id = str(job.get("id") or job.get("job_id") or "").strip()
+                            if not job_id:
+                                continue
+                            cur.execute(
+                                """
+                                INSERT INTO public.job_registry (job_id, payload, updated_at)
+                                VALUES (%s, %s::jsonb, NOW())
+                                ON CONFLICT (job_id) DO UPDATE
+                                SET payload = EXCLUDED.payload,
+                                    updated_at = NOW()
+                                """,
+                                (job_id, json.dumps(job)),
+                            )
+        except Exception as exc:
+            logger.warning("Job registry Supabase write failed, using local fallback: %s", exc)
+
+        # Cache lokal (opsional, jangan gagalkan proses utama)
+        try:
+            JOB_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = JOB_REGISTRY_PATH.with_suffix(".tmp.json")
+            tmp.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+            os.replace(tmp, JOB_REGISTRY_PATH)
+        except Exception as exc:
+            logger.warning("Local job registry cache not updated: %s", exc)
 
 def infer_dataset_source(dataset_id: str) -> str:
     prefix = str(dataset_id or "").split("-")[0].upper()
@@ -1242,19 +1300,29 @@ def invalidate_predictions_cache():
             pass
 
 
-def _load_predictions_from_supabase():
+def _load_predictions_from_supabase(run_id: str | None = None):
     from api.db import get_supabase_connection
 
     with get_supabase_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION READ ONLY")
             cur.execute("SET LOCAL statement_timeout = '60000'")
-            cur.execute(
-                """
-                SELECT record_id_l, record_id_r, match_probability, decision, model_version
-                FROM public.predictions
-                """
-            )
+            if run_id:
+                cur.execute(
+                    """
+                    SELECT record_id_l, record_id_r, match_probability, decision, model_version, run_id
+                    FROM public.predictions
+                    WHERE run_id = %s
+                    """,
+                    (run_id,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT record_id_l, record_id_r, match_probability, decision, model_version, run_id
+                    FROM public.predictions
+                    """
+                )
             columns = [column[0] for column in cur.description]
             rows = cur.fetchall()
     if not rows:
@@ -1396,9 +1464,10 @@ def get_predictions(run_id: str = None):
     now = datetime.now(timezone.utc).timestamp()
     if now - _predictions_db_failed_at > 30:
         try:
-            frame = _load_predictions_from_supabase()
+            frame = _load_predictions_from_supabase(effective_run_id)
             if frame is not None and not frame.empty:
-                if "run_id" in frame.columns:
+                # fallback filter kalau run_id tidak dikirim/kolom beda
+                if "run_id" in frame.columns and effective_run_id:
                     frame = frame[frame["run_id"] == effective_run_id]
                 _predictions_df = frame
                 _predictions_mtime = None
@@ -1690,14 +1759,18 @@ def pair_decision(
     # MATCH/NON_MATCH keluar dari queue; REVIEW tetap tertunda.
     global _predictions_df, _predictions_mtime, _predictions_source
     df.loc[mask, "decision"] = decision
-    PREDICTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(PREDICTIONS_PATH, index=False)
     _predictions_df = df
-    _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns
-    if _predictions_source == "supabase":
-        _update_prediction_decision_in_supabase(
-            audit["record_id_l"], audit["record_id_r"], decision
-        )
+    # Utama: sinkron ke Supabase. File lokal hanya cache opsional.
+    _update_prediction_decision_in_supabase(
+        audit["record_id_l"], audit["record_id_r"], decision
+    )
+    try:
+        PREDICTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        df.to_parquet(PREDICTIONS_PATH, index=False)
+        _predictions_mtime = PREDICTIONS_PATH.stat().st_mtime_ns
+    except Exception as exc:
+        logger.warning("Local predictions cache not updated: %s", exc)
+        _predictions_mtime = None
 
     _REVIEWED_KEYS_CACHE["mtime_ns"] = None
     _REVIEWED_KEYS_CACHE["keys"] = None
@@ -2790,20 +2863,18 @@ def get_activity_feed(request: Request, limit: int = Query(15, ge=1, le=50)):
             pass
 
     # 3. Processing runs
-    if JOB_REGISTRY_PATH.exists():
-        try:
-            import json
-            job_reg = json.loads(JOB_REGISTRY_PATH.read_text(encoding="utf-8"))
-            for j in job_reg.get("jobs", [])[:limit]:
-                feed.append({
-                    "type": "run",
-                    "title": f"Run {j.get('id')}",
-                    "detail": f"Dataset: {j.get('dataset_name', j.get('dataset_id'))} · Status: {j.get('status')}",
-                    "time": j.get("created_at"),
-                    "tone": "violet",
-                })
-        except Exception:
-            pass
+    try:
+        job_reg = read_job_registry()
+        for j in job_reg.get("jobs", [])[:limit]:
+            feed.append({
+                "type": "run",
+                "title": f"Run {j.get('id')}",
+                "detail": f"Dataset: {j.get('dataset_name', j.get('dataset_id'))} | Status: {j.get('status')}",
+                "time": j.get("created_at"),
+                "tone": "violet",
+            })
+    except Exception:
+        pass
 
     # Sort descending by time
     def parse_time(item):
@@ -4097,16 +4168,15 @@ _LAST_JOB_PAIRS = 0
 _LAST_JOB_RECORDS = 0
 _LAST_JOB_OUTPUT = None
 try:
-    if __import__("os").path.exists(_JOB_REGISTRY_PATH):
-        _REGISTRY = _json.load(open(_JOB_REGISTRY_PATH, encoding="utf-8"))
-        _JOBS = _REGISTRY.get("jobs", [])
-        # Daftar jobs sudah berurutan dari terbaru ke lama, jadi ambil yang pertama Completed
-        for job in _JOBS:
-            if job.get("status") == "Completed":
-                _LAST_JOB_PAIRS = job.get("pairs_scored", 0) or 0
-                _LAST_JOB_RECORDS = job.get("records_count", 0) or 0
-                _LAST_JOB_OUTPUT = job.get("output_file")
-                break
+    _REGISTRY = read_job_registry()
+    _JOBS = _REGISTRY.get("jobs", [])
+    # Daftar jobs sudah berurutan dari terbaru ke lama, jadi ambil yang pertama Completed
+    for job in _JOBS:
+        if job.get("status") == "Completed":
+            _LAST_JOB_PAIRS = job.get("pairs_scored", 0) or 0
+            _LAST_JOB_RECORDS = job.get("records_count", 0) or 0
+            _LAST_JOB_OUTPUT = job.get("output_file")
+            break
 except Exception:
     _REGISTRY = None
     _JOBS = []
@@ -4125,24 +4195,24 @@ def _job_run_id(job):
 
 
 def _latest_completed_job():
-    """Baca job Completed terbaru langsung dari registry (selalu segar)."""
+    """Baca job Completed terbaru (utama: Supabase, fallback: lokal)."""
     try:
-        if _JOB_REGISTRY_PATH and __import__("os").path.exists(_JOB_REGISTRY_PATH):
-            mtime_ns = __import__("os").stat(_JOB_REGISTRY_PATH).st_mtime_ns
-            if _LAST_JOB_CACHE["mtime_ns"] == mtime_ns and _LAST_JOB_CACHE["job"] is not None:
-                return _LAST_JOB_CACHE["job"]
-            registry = json.loads(open(_JOB_REGISTRY_PATH, encoding="utf-8").read())
-            for job in registry.get("jobs", []):
-                if job.get("status") == "Completed":
-                    if not job.get("run_id"):
-                        derived = _job_run_id(job)
-                        if derived:
-                            job = {**job, "run_id": derived}
-                    _LAST_JOB_CACHE["mtime_ns"] = mtime_ns
-                    _LAST_JOB_CACHE["job"] = job
-                    return job
-            _LAST_JOB_CACHE["mtime_ns"] = mtime_ns
-            _LAST_JOB_CACHE["job"] = None
+        now = datetime.now(timezone.utc).timestamp()
+        cache_age = now - float(_LAST_JOB_CACHE.get("mtime_ns") or 0)
+        if _LAST_JOB_CACHE.get("job") is not None and cache_age < 10:
+            return _LAST_JOB_CACHE["job"]
+        registry = read_job_registry()
+        for job in registry.get("jobs", []):
+            if job.get("status") == "Completed":
+                if not job.get("run_id"):
+                    derived = _job_run_id(job)
+                    if derived:
+                        job = {**job, "run_id": derived}
+                _LAST_JOB_CACHE["mtime_ns"] = now
+                _LAST_JOB_CACHE["job"] = job
+                return job
+        _LAST_JOB_CACHE["mtime_ns"] = now
+        _LAST_JOB_CACHE["job"] = None
     except Exception:
         pass
     return None
@@ -5277,6 +5347,38 @@ def save_outputs(data: dict, request: Request):
         status = 409 if type(e).__name__ == "UniqueViolation" else 500
         raise HTTPException(status_code=status, detail=f"{type(e).__name__}: {e}")
     return JSONResponse({"status": "success", "table": table, "rows": n})
+
+
+@app.post("/api/model/thresholds")
+async def save_model_thresholds(request: Request):
+    """Simpan threshold_match dan threshold_review ke models/latest.json."""
+    require_api_key(request)
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    threshold_match = body.get("threshold_match")
+    threshold_review = body.get("threshold_review")
+    if threshold_match is None or threshold_review is None:
+        raise HTTPException(status_code=400, detail="threshold_match and threshold_review are required")
+    if not (0 <= float(threshold_match) <= 1) or not (0 <= float(threshold_review) <= 1):
+        raise HTTPException(status_code=400, detail="thresholds must be between 0 and 1")
+    # Tulis ke models/latest.json
+    MODEL_PATH = Path(__file__).parent.parent / "models" / "latest.json"
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if MODEL_PATH.exists():
+        try:
+            existing = json.loads(MODEL_PATH.read_text())
+        except Exception:
+            existing = {}
+    else:
+        existing = {}
+    existing["threshold_match"] = float(threshold_match)
+    existing["threshold_review"] = float(threshold_review)
+    existing["updated_at"] = datetime.now(timezone.utc).isoformat()
+    MODEL_PATH.write_text(json.dumps(existing, indent=2))
+    return JSONResponse({"status": "saved", "threshold_match": float(threshold_match), "threshold_review": float(threshold_review)})
 
 
 if __name__ == "__main__":

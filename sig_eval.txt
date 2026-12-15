@@ -1,0 +1,54 @@
+def evaluate_linkage(
+    truth: pd.DataFrame,
+    threshold: float,
+    device_records: set[str],
+    full: bool = True,
+) -> dict:
+    preds_path = active_path(predictions_path(full=full))
+    if not preds_path.exists():
+        return _unavailable("linkage scoring", f"{preds_path.name} not found")
+
+    available = set(pd.read_parquet(preds_path).columns)
+    wanted = [
+        c
+        for c in ("record_id_l", "record_id_r", "match_probability", "match_weight")
+        if c in available
+    ]
+    preds = pd.read_parquet(preds_path, columns=wanted)
+
+    if truth.empty:
+        # Tanpa kanal acuan, sebaran skor tetap dapat dilaporkan: ini menunjukkan
+        # apakah model mampu menyatakan tingkat ketidakpastian.
+        return {
+            "status": "unavailable",
+            "what": "does the model score true pairs correctly",
+            "reason": "no device_id channel in this dataset",
+            "score_distribution": _score_distribution(preds),
+            "proves": "whether the score distribution has any gradient",
+            "does_not_prove": "any accuracy figure",
+        }
+
+    edges = match_edges(preds, threshold)
+    result = score(truth, edges, threshold, device_records)
+    distribution = preds.merge(truth, on=["record_id_l", "record_id_r"], how="inner")
+    return {
+        "status": "measured",
+        "threshold": threshold,
+        "truth_pairs": result["truth_pairs"],
+        "truth_pairs_scored_above_threshold": result["matched_truth_pairs"],
+        "truth_pairs_scored_below_threshold": result["missed_truth_pairs"],
+        "match_edges": result["match_edges"],
+        "false_merges": result["false_merges"],
+        "unverifiable_edges": result["unverifiable_edges"],
+        "recall_on_truth": result["recall"],
+        "precision_on_truth": result["precision"],
+        "truth_probability_min": float(distribution["match_probability"].min())
+        if len(distribution)
+        else None,
+        "score_distribution": _score_distribution(preds),
+        "proves": "the model scores true pairs above the threshold and rejects others",
+        "does_not_prove": (
+            "that true pairs exist beyond those the truth channel can see — the "
+            "answer-key caveat applies to every number here"
+        ),
+    }

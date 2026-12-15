@@ -1,6 +1,8 @@
 "Database operations for API"
 import os
+import threading
 import psycopg2
+from psycopg2 import pool as psycopg2_pool
 from psycopg2.extras import RealDictCursor
 from contextlib import contextmanager
 from dotenv import load_dotenv
@@ -18,20 +20,54 @@ POSTGRES_USER = os.environ.get("POSTGRES_USER", "crm_user")
 POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD")
 
 
-@contextmanager
-def get_connection():
-    if not POSTGRES_PASSWORD:
-        raise RuntimeError("POSTGRES_PASSWORD belum diset untuk koneksi PostgreSQL lokal")
-    url = f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
-    conn = psycopg2.connect(url)
+_POOL_LOCK = threading.Lock()
+_LOCAL_POOL = None
+_SUPABASE_POOL = None
+_SUPABASE_POOL_URL = None
+
+
+def _get_pool_bounds():
+    minconn = max(1, int(os.environ.get("DB_POOL_MIN", "1")))
+    maxconn = max(minconn, int(os.environ.get("DB_POOL_MAX", "10")))
+    return minconn, maxconn
+
+
+def _borrow_connection(pool_instance):
+    conn = pool_instance.getconn()
+    if conn.closed:
+        pool_instance.putconn(conn, close=True)
+        conn = pool_instance.getconn()
+    return conn
+
+
+def _return_connection(pool_instance, conn):
+    if conn is None:
+        return
+    if conn.closed:
+        pool_instance.putconn(conn, close=True)
+        return
     try:
-        yield conn
-    finally:
-        conn.close()
+        if not conn.autocommit:
+            conn.rollback()
+        pool_instance.putconn(conn)
+    except Exception:
+        pool_instance.putconn(conn, close=True)
 
 
-@contextmanager
-def get_supabase_connection():
+def _get_local_pool():
+    global _LOCAL_POOL
+    if _LOCAL_POOL is None:
+        with _POOL_LOCK:
+            if _LOCAL_POOL is None:
+                if not POSTGRES_PASSWORD:
+                    raise RuntimeError("POSTGRES_PASSWORD belum diset untuk koneksi PostgreSQL lokal")
+                url = f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
+                minconn, maxconn = _get_pool_bounds()
+                _LOCAL_POOL = psycopg2_pool.ThreadedConnectionPool(minconn, maxconn, dsn=url)
+    return _LOCAL_POOL
+
+
+def _build_supabase_url():
     url = os.getenv("SUPABASE_DATABASE_URL")
     password = os.getenv("SUPABASE_PASSWORD") or os.getenv("PASSWORD_SUPABASE")
 
@@ -50,11 +86,47 @@ def get_supabase_connection():
             raise RuntimeError("Password Supabase belum diset (SUPABASE_PASSWORD)")
         url = f"postgresql://postgres:{quote(password, safe='')}@{url}"
 
-    conn = psycopg2.connect(url, sslmode="require", connect_timeout=10)
+    return url
+
+
+def _get_supabase_pool():
+    global _SUPABASE_POOL, _SUPABASE_POOL_URL
+    url = _build_supabase_url()
+    if _SUPABASE_POOL is None or _SUPABASE_POOL_URL != url:
+        with _POOL_LOCK:
+            if _SUPABASE_POOL is None or _SUPABASE_POOL_URL != url:
+                if _SUPABASE_POOL is not None:
+                    _SUPABASE_POOL.closeall()
+                minconn, maxconn = _get_pool_bounds()
+                _SUPABASE_POOL = psycopg2_pool.ThreadedConnectionPool(
+                    minconn,
+                    maxconn,
+                    dsn=url,
+                    sslmode="require",
+                    connect_timeout=10,
+                )
+                _SUPABASE_POOL_URL = url
+    return _SUPABASE_POOL
+
+
+@contextmanager
+def get_connection():
+    pool_instance = _get_local_pool()
+    conn = _borrow_connection(pool_instance)
     try:
         yield conn
     finally:
-        conn.close()
+        _return_connection(pool_instance, conn)
+
+
+@contextmanager
+def get_supabase_connection():
+    pool_instance = _get_supabase_pool()
+    conn = _borrow_connection(pool_instance)
+    try:
+        yield conn
+    finally:
+        _return_connection(pool_instance, conn)
 
 @contextmanager
 def get_cursor():

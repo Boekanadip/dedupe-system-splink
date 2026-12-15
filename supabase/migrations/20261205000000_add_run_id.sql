@@ -41,7 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_entity_membership_run_id ON public.entity_members
 CREATE INDEX IF NOT EXISTS idx_master_customer_run_id ON public.master_customer_current(run_id);
 
 COMMENT ON TABLE public.predictions IS 'Splink prediction pairs, migrated from outputs/splink_predictions.parquet. Linked to job run.';
-COMMENT ON COLUMN public.predictions.run_id 'UUID linking this prediction row to a job run in job_registry.json';
+COMMENT ON COLUMN public.predictions.run_id IS 'UUID linking this prediction row to a job run in job_registry.json';
 COMMENT ON COLUMN public.entity_map.run_id 'UUID linking entity to job run';
 COMMENT ON COLUMN public.entity_membership.run_id 'UUID linking membership to job run';
 COMMENT ON COLUMN public.master_customer_current.run_id 'UUID linking master customer to job run';

@@ -65,6 +65,11 @@ QUEUE_COLUMNS: list[str] = [
     "agree_name",
     "agree_city",
     "match_probability",
+    "sinyal_cocok",
+    "sinyal_beda",
+    "sinyal_kosong",
+    "alasan_keputusan",
+    "business_rule",
     *[f"{f}_{side}" for side in ("l", "r") for f in REVIEW_FIELDS],
     "label",
     "review_status",
@@ -216,7 +221,12 @@ def build_review_queue(df: pd.DataFrame, full: bool = False) -> pd.DataFrame:
         )
         return pd.DataFrame()
 
-    preds = pd.read_parquet(predictions_path)[["record_id_l", "record_id_r", "match_probability"]]
+    pred_cols = [
+        "record_id_l", "record_id_r", "match_probability",
+        "sinyal_cocok", "sinyal_beda", "sinyal_kosong", "alasan_keputusan", "business_rule",
+    ]
+    preds_all = pd.read_parquet(predictions_path)
+    preds = preds_all[[c for c in pred_cols if c in preds_all.columns]].copy()
     silver = build_silver(df)
     modelled = set(preds["record_id_l"]) | set(preds["record_id_r"])
     silver_in_scope = silver[
@@ -231,7 +241,7 @@ def build_review_queue(df: pd.DataFrame, full: bool = False) -> pd.DataFrame:
         silver[["record_id_l", "record_id_r", "label", "evidence"]],
         on=["record_id_l", "record_id_r"],
         how="left",
-    ).merge(agree_fields(df, preds), on=["record_id_l", "record_id_r"], how="left")
+    ).merge(agree_fields(df, preds[["record_id_l", "record_id_r"]]), on=["record_id_l", "record_id_r"], how="left")
 
     agree_cols = ["agree_email", "agree_phone", "agree_dob", "agree_name", "agree_city"]
     merged["agree_count"] = merged[agree_cols].fillna(False).sum(axis=1)
@@ -273,15 +283,18 @@ def build_review_queue(df: pd.DataFrame, full: bool = False) -> pd.DataFrame:
     queue = queue.sort_values(
         ["agree_count", "match_probability"], ascending=[False, False]
     )
-    return queue[
-        [
-            "record_id_l", "record_id_r", "stratum", "agree_count",
-            *agree_cols,
-            "match_probability",
-            *[f"{f}_{side}" for side in ("l", "r") for f in REVIEW_FIELDS],
-            "label", "review_status", "reviewer", "reviewer_note",
-        ]
+    wanted = [
+        "record_id_l", "record_id_r", "stratum", "agree_count",
+        *agree_cols,
+        "match_probability",
+        "sinyal_cocok", "sinyal_beda", "sinyal_kosong", "alasan_keputusan", "business_rule",
+        *[f"{f}_{side}" for side in ("l", "r") for f in REVIEW_FIELDS],
+        "label", "review_status", "reviewer", "reviewer_note",
     ]
+    for col in wanted:
+        if col not in queue.columns:
+            queue[col] = None
+    return queue[wanted]
 
 
 def load_labels(source: str | None = None) -> tuple[pd.DataFrame | None, str]:

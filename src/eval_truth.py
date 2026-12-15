@@ -99,6 +99,7 @@ def rule_coverage(df: pd.DataFrame, truth: pd.DataFrame) -> pd.DataFrame:
     tidak mungkin otomatis menjangkau seluruh penyebutnya sendiri."""
     con = duckdb.connect()
     con.register("src", df)
+    con.register("truth", truth)
     rows = []
     for name, cols in load_benchmark_rules():
         pairs = con.execute(pairs_sql(cols)).fetchdf()
@@ -112,11 +113,12 @@ def rule_coverage(df: pd.DataFrame, truth: pd.DataFrame) -> pd.DataFrame:
                     WHERE p.record_id_l = t.record_id_l AND p.record_id_r = t.record_id_r
                 )
                 """
-            ).fetchone()[0]
-            # DuckDB must fully finish the query before unregistering its relation.
-            con.execute("SELECT 1").fetchone()
+            ).fetchall()[0][0]
         finally:
-            con.unregister("pairs_temp")
+            try:
+                con.unregister("pairs_temp")
+            except Exception:
+                pass
         rows.append(
             {
                 "rule": name,

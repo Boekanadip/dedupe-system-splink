@@ -613,6 +613,69 @@ ZERO_EVIDENCE_FIELDS = (
     "address_std", "phone_std", "dob_std", "city_std",
 )
 
+EXPLAIN_FIELDS = (
+    ("email_std", "email"),
+    ("phone_std", "telepon"),
+    ("dob_std", "tanggal lahir"),
+    ("first_name_std", "nama depan"),
+    ("last_name_std", "nama belakang"),
+    ("address_std", "alamat"),
+    ("city_std", "kota"),
+)
+
+
+def add_explanations(pred_df: pd.DataFrame) -> pd.DataFrame:
+    out = pred_df.copy()
+    cocok = []
+    beda = []
+    kosong = []
+    alasan = []
+
+    for row in out.itertuples(index=False):
+        row_cocok = []
+        row_beda = []
+        row_kosong = []
+        for col, label in EXPLAIN_FIELDS:
+            left = getattr(row, f"{col}_l", None)
+            right = getattr(row, f"{col}_r", None)
+            left_missing = left is None or (isinstance(left, float) and pd.isna(left)) or str(left).strip() in ("", "<NA>", "nan", "None")
+            right_missing = right is None or (isinstance(right, float) and pd.isna(right)) or str(right).strip() in ("", "<NA>", "nan", "None")
+            if left_missing or right_missing:
+                row_kosong.append(label)
+            elif str(left) == str(right):
+                row_cocok.append(label)
+            else:
+                row_beda.append(label)
+
+        cocok.append(", ".join(row_cocok) if row_cocok else "-")
+        beda.append(", ".join(row_beda) if row_beda else "-")
+        kosong.append(", ".join(row_kosong) if row_kosong else "-")
+
+        rule = getattr(row, "business_rule", None)
+        decision = getattr(row, "decision", None)
+        parts = []
+        if row_cocok:
+            parts.append("cocok: " + ", ".join(row_cocok))
+        if row_beda:
+            parts.append("beda: " + ", ".join(row_beda))
+        if row_kosong:
+            parts.append("kosong: " + ", ".join(row_kosong))
+        if isinstance(rule, str) and rule:
+            parts.append("aturan: " + rule)
+        if decision == "MATCH":
+            parts.append("kesimpulan: otomatis dianggap orang yang sama")
+        elif decision == "REVIEW":
+            parts.append("kesimpulan: perlu dicek manusia")
+        elif decision == "NON_MATCH":
+            parts.append("kesimpulan: dianggap bukan orang yang sama")
+        alasan.append("; ".join(parts) if parts else "-")
+
+    out["sinyal_cocok"] = cocok
+    out["sinyal_beda"] = beda
+    out["sinyal_kosong"] = kosong
+    out["alasan_keputusan"] = alasan
+    return out
+
 
 def apply_business_rules(pred_df: pd.DataFrame, verbose: bool = False) -> pd.DataFrame:
     out = pred_df.copy()
@@ -653,7 +716,6 @@ def apply_business_rules(pred_df: pd.DataFrame, verbose: bool = False) -> pd.Dat
     out["business_rule"] = None
     out.loc[keys_same & dob_both, "business_rule"] = "strong_agreement_email_name_address"
     out.loc[unverified_dob, "business_rule"] = "unverified_dob"
-    out.loc[force_non & ~force_non_by_email_fullname & ~unverified_dob, "business_rule"] = "no_field_agreement"
     out.loc[force_non_by_email_fullname, "business_rule"] = "conflicting_email_fullname"
 
     out.loc[unverified_dob, "decision"] = "REVIEW"
@@ -667,7 +729,7 @@ def apply_business_rules(pred_df: pd.DataFrame, verbose: bool = False) -> pd.Dat
             f"no_agreement={int(force_non.sum()):,}, "
             f"conflict_email_fullname={int(force_non_by_email_fullname.sum()):,}"
         )
-    return out
+    return add_explanations(out)
 
 
 def _fuzzy_match_candidates(

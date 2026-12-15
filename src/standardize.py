@@ -25,10 +25,45 @@ from .profiling import load_raw
 NUMERIC_DATE = re.compile(r"^(\d{1,4})([-/.])(\d{1,2})\2(\d{1,4})$")
 
 
+NAME_TITLES = {
+    "mr", "mrs", "ms", "miss", "dr", "prof", "sir", "madam",
+    "bapak", "ibu", "pak", "bu", "sdr", "sdri",
+}
+EMAIL_PLACEHOLDERS = {
+    "", "na", "n/a", "none", "null", "unknown", "noemail", "no-email",
+    "test@test.com", "example@example.com", "email@email.com",
+}
+EMAIL_DOMAIN_FIXES = {
+    "gamil.com": "gmail.com",
+    "gmial.com": "gmail.com",
+    "gmal.com": "gmail.com",
+    "gmail.con": "gmail.com",
+    "gmail.co": "gmail.com",
+    "hotnail.com": "hotmail.com",
+    "hotmai.com": "hotmail.com",
+    "yaho.com": "yahoo.com",
+    "yahooo.com": "yahoo.com",
+}
+PHONE_PLACEHOLDERS = {
+    "", "0", "0000000000", "1234567890", "9999999999", "1111111111",
+}
+ADDRESS_STOPWORDS = {
+    "street", "st", "road", "rd", "avenue", "ave", "jalan", "jl", "jln",
+    "no", "nomor", "rt", "rw", "blok", "block",
+}
+DOB_PLACEHOLDERS = {"1900-01-01", "0001-01-01", "1901-01-01", "1970-01-01"}
+
+
+def _strip_accents(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
 def normalize_text(value) -> str | None:
     if pd.isna(value):
         return None
     text = unicodedata.normalize("NFKC", str(value)).strip().lower()
+    text = _strip_accents(text)
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"[^\w\s'’-]", " ", text, flags=re.UNICODE)
     text = re.sub(r"\s+", " ", text).strip()
@@ -49,14 +84,39 @@ _PERSON_NAME_FIELDS = {"first_name", "last_name"}
 def normalize_person_name(value) -> str | None:
     if pd.isna(value):
         return None
-    return normalize_text(str(value).translate(_LEET_TABLE))
+    text = normalize_text(str(value).translate(_LEET_TABLE))
+    if not text:
+        return None
+    parts = []
+    for part in text.split():
+        clean = part.strip(".'-")
+        if clean in NAME_TITLES:
+            continue
+        parts.append(part)
+    cleaned = " ".join(parts).strip()
+    return cleaned or None
 
 
 def normalize_email(value) -> str | None:
     if pd.isna(value):
         return None
     text = str(value).strip().lower()
-    return text or None
+    if text in EMAIL_PLACEHOLDERS:
+        return None
+    if "@" not in text:
+        return None
+    local, domain = text.split("@", 1)
+    local = local.split("+", 1)[0].strip().strip(".")
+    domain = domain.strip()
+    if domain == "googlemail.com":
+        domain = "gmail.com"
+    domain = EMAIL_DOMAIN_FIXES.get(domain, domain)
+    text = f"{local}@{domain}" if local and domain else None
+    if not text or text in EMAIL_PLACEHOLDERS:
+        return None
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", text):
+        return None
+    return text
 
 
 def normalize_phone(value) -> str | None:
@@ -77,6 +137,12 @@ def normalize_phone(value) -> str | None:
         digits = digits[2:]
     if digits.startswith("0"):
         digits = digits[1:]
+    if digits in PHONE_PLACEHOLDERS:
+        return None
+    if len(set(digits)) == 1:
+        return None
+    if len(digits) < 7:
+        return None
     return digits or None
 
 
@@ -112,13 +178,15 @@ def normalize_date(value, dayfirst: bool) -> str | None:
 
                 month, day = (b, a) if dayfirst else (a, b)
         try:
-            return date(int(year), int(month), int(day)).isoformat()
+            iso = date(int(year), int(month), int(day)).isoformat()
         except ValueError:
             return None
+        return None if iso in DOB_PLACEHOLDERS else iso
 
     for fmt in ("%d-%b-%Y", "%d %b %Y", "%b %d %Y"):
         try:
-            return datetime.strptime(text, fmt).date().isoformat()
+            iso = datetime.strptime(text, fmt).date().isoformat()
+            return None if iso in DOB_PLACEHOLDERS else iso
         except ValueError:
             continue
     return None
@@ -230,6 +298,7 @@ def add_blocking_keys(df: pd.DataFrame) -> pd.DataFrame:
         df["phone_pre7"] = df["phone_std"].str.slice(0, 7)
         # Dipakai rule name_fuzzy_last4; wajib ada agar model bisa diprediksi.
         df["phone_last4"] = df["phone_std"].str.slice(-4)
+        df["phone_last9"] = df["phone_std"].str.slice(-9)
 
     if "dob_std" in df:
         df["dob_year_std"] = df["dob_std"].str.slice(0, 4)
@@ -295,11 +364,18 @@ def standardize(
         if source in df:
             # Fold leet hanya untuk nama. Alamat berisi angka ("no. 3") dan
             # akan rusak bila 3->e diterapkan di sana.
-            mapper = (
-                normalize_person_name
-                if canonical in _PERSON_NAME_FIELDS
-                else normalize_name
-            )
+            if canonical in _PERSON_NAME_FIELDS:
+                mapper = normalize_person_name
+            elif canonical == "address":
+                def mapper(v):
+                    text = normalize_name(v)
+                    if not text:
+                        return None
+                    parts = [p for p in text.split() if p not in ADDRESS_STOPWORDS]
+                    cleaned = " ".join(parts).strip()
+                    return cleaned or text
+            else:
+                mapper = normalize_name
             df[f"{canonical}_std"] = df[source].map(mapper)
 
     source = COLUMN_MAP["email"]
