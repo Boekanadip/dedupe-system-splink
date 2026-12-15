@@ -269,13 +269,10 @@ export const dedupApi = {
       },
     ),
 
-  // supabase
   getSupabaseStatus: () => apiRequest("/api/supabase/status"),
-
   getSupabaseTables: () => apiRequest("/api/supabase/tables"),
-
   getSupabaseDatasets: () => apiRequest("/api/supabase/datasets"),
-
+  
   getSupabaseTableColumns: (table) =>
     apiRequest(`/api/supabase/tables/${encodeURIComponent(table)}/columns`),
 
@@ -291,7 +288,6 @@ export const dedupApi = {
     }),
 };
 
-/** Backend pair row -> shape used by the existing review table. */
 export function toReviewRow(pair, detail = null) {
   const leftId = pair.record_id_l;
   const rightId = pair.record_id_r;

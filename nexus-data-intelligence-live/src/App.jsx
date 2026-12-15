@@ -496,7 +496,10 @@ function App() {
   const [selectedReview, setSelectedReview] = useState(null)
   const [reviewTab, setReviewTab] = useState('queue')
   const [reviewDecisionSaving, setReviewDecisionSaving] = useState(false)
-  const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
+const [thresholdMatch, setThresholdMatch] = useState(modelInfo?.threshold_match || 0.84)
+const [thresholdReview, setThresholdReview] = useState(modelInfo?.threshold_review || 0.35)
+const [thresholdSaving, setThresholdSaving] = useState(false)
+const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
   const [reviewQueueError, setReviewQueueError] = useState('')
   const [reviewQueuePage, setReviewQueuePage] = useState(1)
   const [reviewQueueTotal, setReviewQueueTotal] = useState(0)
@@ -626,7 +629,7 @@ function App() {
   const [evaluationLoading, setEvaluationLoading] = useState(false)
   const [evaluationError, setEvaluationError] = useState('')
   const [workspaceSettings, setWorkspaceSettings] = useState({
-    workspace_name: 'HyperData Intelligence',
+    workspace_name: 'HyperData',
     timezone: 'Asia/Jakarta',
     default_landing_page: 'dashboard',
     date_format: 'DD MMM YYYY',
@@ -1617,6 +1620,23 @@ const loadLive = async () => {
               </div>
               <Button icon={Download} onClick={exportDashboardStats}>
                 Export report
+              </Button>
+              <Button
+                className="button positive"
+                onClick={() => {
+                  setRetrainStatus('running')
+                  setRetrainLog('')
+                  retrainOffset.current = 0
+                  dedupApi.startRetrain({ skip_blocking_benchmark: true })
+                    .then(() => flash('Retrain dimulai di background.'))
+                    .catch((e) => {
+                      setRetrainStatus(null)
+                      flash(`Retrain gagal: ${e.message || e}`)
+                    })
+                }}
+                disabled={retrainStatus === 'running'}
+              >
+                Quick Retrain
               </Button>
             </>
           }
@@ -3005,6 +3025,20 @@ const loadLive = async () => {
                   <option value="PHONE_FORMAT_VARIATION">PHONE_FORMAT_VARIATION</option>
                   <option value="EMAIL_ALIAS_VARIATION">EMAIL_ALIAS_VARIATION</option>
                 </select>
+                <div className="select-wrap">
+                  <Filter size={14}/>
+                  <select aria-label="Pilih run untuk remap" value={remapRunId} onChange={event => setRemapRunId(event.target.value)}>
+                    <option value="">Semua run</option>
+                    {runRegistry.map(r => <option key={r.id} value={r.id}>{r.id}</option>)}
+                  </select>
+                </div>
+                <button
+                  className="button positive"
+                  onClick={() => remapEntityMap(remapRunId)}
+                  disabled={remapRunning}
+                >
+                  {remapRunning ? 'Membangun…' : 'Remap Entity Map'}
+                </button>
               </div>
             </div>
           )}
@@ -3328,6 +3362,49 @@ const loadLive = async () => {
         </>}
       />
       {activeVersion && <div className="info-banner"><BrainCircuit size={18}/><div><b>Active model</b><p>Version <code>{activeVersion}</code> · match threshold <b>{modelInfo.threshold_match}</b> · review threshold <b>{modelInfo.threshold_review}</b></p></div></div>}
+      {thresholdEditing && (
+        <div className="threshold-editing">
+          <div style={{marginBottom: '12px'}}>
+            <label style={{marginRight: '12px'}}>Match Threshold</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              max="1"
+              value={thresholdMatch}
+              onChange={(e) => setThresholdMatch(parseFloat(e.target.value))}
+              disabled={thresholdSaving}
+              style={{width: '100px'}}
+            />
+            <span>{thresholdMatch.toFixed(2)}</span>
+          </div>
+          <div style={{marginBottom: '12px'}}>
+            <label style={{marginRight: '12px'}}>Review Threshold</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              max="1"
+              value={thresholdReview}
+              onChange={(e) => setThresholdReview(parseFloat(e.target.value))}
+              disabled={thresholdSaving}
+              style={{width: '100px'}}
+            />
+            <span>{thresholdReview.toFixed(2)}</span>
+          </div>
+          <button
+            onClick={() => {
+              setThresholdSaving(true)
+              // TODO: Call API to save thresholds
+              setThresholdSaving(false)
+            }}
+            disabled={thresholdSaving}
+            style={{marginTop: '8px'}}
+          >
+            {thresholdSaving ? 'Menyimpan…' : 'Simpan'}
+          </button>
+        </div>
+      )}
       {!activeVersion && <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>No active model</b><p>Run a full pipeline first to create a model version before rolling back or retraining.</p></div></div>}
       {retrainStatus === 'running' && <Card className="retrain-log-card"><div className="retrain-loading" role="status" aria-live="polite"><span className="loading-spinner" aria-hidden="true"/><span>Memuat proses retrain...</span></div></Card>}
       {modelVersions.length === 0
@@ -4103,8 +4180,7 @@ const loadLive = async () => {
             <Layers3 size={19} />
           </span>
           <div className="brand-copy">
-            <b>Hyperdata</b>
-            <small>INTELLIGENCE</small>
+            <b>HyperData</b>
           </div>
           <button
             className="collapse-button"
@@ -4286,7 +4362,7 @@ const loadLive = async () => {
         <div className={cx("content-area", `page-${activePage}`)}>
           {renderPage()}
           <footer className="app-footer">
-            <span>© 2026 HyperData Intelligence</span>
+            <span>© 2026 HyperData</span>
             <span className="footer-center">
               <i />{" "}
               {liveState === "live"
