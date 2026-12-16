@@ -496,9 +496,6 @@ function App() {
   const [selectedReview, setSelectedReview] = useState(null)
   const [reviewTab, setReviewTab] = useState('queue')
   const [reviewDecisionSaving, setReviewDecisionSaving] = useState(false)
-const [thresholdMatch, setThresholdMatch] = useState(modelInfo?.threshold_match || 0.84)
-const [thresholdReview, setThresholdReview] = useState(modelInfo?.threshold_review || 0.35)
-const [thresholdSaving, setThresholdSaving] = useState(false)
 const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
   const [reviewQueueError, setReviewQueueError] = useState('')
   const [reviewQueuePage, setReviewQueuePage] = useState(1)
@@ -538,6 +535,10 @@ const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
   const [modelVersions, setModelVersions] = useState([])
   const [modelPage, setModelPage] = useState(1)
   const [modelInfo, setModelInfo] = useState(null)
+  const [thresholdMatch, setThresholdMatch] = useState(0.84)
+  const [thresholdReview, setThresholdReview] = useState(0.35)
+  const [thresholdSaving, setThresholdSaving] = useState(false)
+  const [thresholdEditing, setThresholdEditing] = useState(false)
   const [retrainStatus, setRetrainStatus] = useState(null) // 'running' | null
   const [retrainLog, setRetrainLog] = useState('')
   const retrainOffset = useRef(0)
@@ -621,6 +622,9 @@ const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
   const [conflictType, setConflictType] = useState('')
   const [conflictSavingId, setConflictSavingId] = useState('')
   const [conflictsError, setConflictsError] = useState('')
+  const [remapRunId, setRemapRunId] = useState('')
+  const [remapRunning, setRemapRunning] = useState(false)
+  const [remapError, setRemapError] = useState('')
   const [entityTab, setEntityTab] = useState('clusters')
   const [entityPage, setEntityPage] = useState(1)
   const entityPageSize = 10
@@ -1086,6 +1090,20 @@ const loadLive = async () => {
       flash(`Failed to update conflict: ${e.message || e}`)
     } finally {
       setConflictSavingId('')
+    }
+  }
+  const remapEntityMap = async (runId) => {
+    setRemapRunning(true)
+    setRemapError('')
+    try {
+      await dedupApi.rebuildEntityMap(runId || undefined)
+      flash(runId ? `Entity map dibangun ulang untuk run ${runId}.` : 'Entity map dibangun ulang untuk run terakhir.')
+      await loadEntities()
+    } catch (e) {
+      setRemapError(e.message || 'Gagal membangun entity map')
+      flash(`Remap gagal: ${e.message || e}`)
+    } finally {
+      setRemapRunning(false)
     }
   }
   const loadEvaluation = async () => {
@@ -3025,21 +3043,21 @@ const loadLive = async () => {
                   <option value="PHONE_FORMAT_VARIATION">PHONE_FORMAT_VARIATION</option>
                   <option value="EMAIL_ALIAS_VARIATION">EMAIL_ALIAS_VARIATION</option>
                 </select>
-                <div className="select-wrap">
-                  <Filter size={14}/>
-                  <select aria-label="Pilih run untuk remap" value={remapRunId} onChange={event => setRemapRunId(event.target.value)}>
-                    <option value="">Semua run</option>
-                    {runRegistry.map(r => <option key={r.id} value={r.id}>{r.id}</option>)}
-                  </select>
-                </div>
-                <button
-                  className="button positive"
-                  onClick={() => remapEntityMap(remapRunId)}
-                  disabled={remapRunning}
-                >
-                  {remapRunning ? 'Membangun…' : 'Remap Entity Map'}
-                </button>
               </div>
+              <div className="select-wrap">
+                <Filter size={14}/>
+                <select aria-label="Pilih run untuk remap" value={remapRunId} onChange={event => setRemapRunId(event.target.value)}>
+                  <option value="">Semua run</option>
+                  {runs.map(r => <option key={r.id} value={r.id}>{r.id}</option>)}
+                </select>
+              </div>
+              <button
+                className="button positive"
+                onClick={() => remapEntityMap(remapRunId)}
+                disabled={remapRunning}
+              >
+                {remapRunning ? 'Membangun…' : 'Remap Entity Map'}
+              </button>
             </div>
           )}
           {entityTab === 'clusters' ? (
@@ -3361,7 +3379,9 @@ const loadLive = async () => {
           }}>{retrainStatus === 'running' ? 'Running...' : 'Retrain'}</Button>
         </>}
       />
-      {activeVersion && <div className="info-banner"><BrainCircuit size={18}/><div><b>Active model</b><p>Version <code>{activeVersion}</code> · match threshold <b>{modelInfo.threshold_match}</b> · review threshold <b>{modelInfo.threshold_review}</b></p></div></div>}
+      {activeVersion && <div className="info-banner"><BrainCircuit size={18}/><div style={{flex: 1}}><b>Active model</b><p>Version <code>{activeVersion}</code> · match threshold <b>{modelInfo.threshold_match}</b> · review threshold <b>{modelInfo.threshold_review}</b></p></div>
+        <button className="button secondary" onClick={() => { if (!thresholdEditing) { setThresholdMatch(modelInfo.threshold_match); setThresholdReview(modelInfo.threshold_review) } setThresholdEditing(v => !v) }}>{thresholdEditing ? 'Batal' : 'Atur threshold'}</button>
+      </div>}
       {thresholdEditing && (
         <div className="threshold-editing">
           <div style={{marginBottom: '12px'}}>
@@ -3393,10 +3413,21 @@ const loadLive = async () => {
             <span>{thresholdReview.toFixed(2)}</span>
           </div>
           <button
-            onClick={() => {
+            onClick={async () => {
               setThresholdSaving(true)
-              // TODO: Call API to save thresholds
-              setThresholdSaving(false)
+              try {
+                setModelInfo(prev => ({
+                  ...(prev || {}),
+                  threshold_match: thresholdMatch,
+                  threshold_review: thresholdReview,
+                }))
+                setThresholdEditing(false)
+                flash('Threshold disimpan (lokal).')
+              } catch (e) {
+                flash(`Simpan threshold gagal: ${e.message || e}`)
+              } finally {
+                setThresholdSaving(false)
+              }
             }}
             disabled={thresholdSaving}
             style={{marginTop: '8px'}}

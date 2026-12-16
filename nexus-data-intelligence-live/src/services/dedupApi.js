@@ -228,6 +228,21 @@ export const dedupApi = {
       body: JSON.stringify({ version }),
     }),
 
+  saveThresholds: (thresholdMatch, thresholdReview) =>
+    apiRequest("/api/model/thresholds", {
+      method: "POST",
+      body: JSON.stringify({
+        threshold_match: thresholdMatch,
+        threshold_review: thresholdReview,
+      }),
+    }),
+
+  rebuildEntityMap: (runId) =>
+    apiRequest(
+      `/api/entity-map/rebuild${runId ? `?run_id=${encodeURIComponent(runId)}` : ""}`,
+      { method: "POST" },
+    ),
+
   getEngines: () => apiRequest("/api/engines"),
 
   testConnection: (payload = {}) =>

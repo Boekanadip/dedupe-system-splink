@@ -694,7 +694,11 @@ kbd { white-space: nowrap; border: 1px solid var(--border-secondary); border-rad
 .info-banner > svg { flex: 0 0 auto; margin-top: 1px; }
 .info-banner b { color: #48698e; font-size: 13px; }
 .info-banner p { margin: 4px 0 0; color: #8298b4; font-size: 13px; line-height: 1.5; }
-.info-banner.compact { margin: 13px 0 0; padding: 10px 11px; }
+.threshold-editing { margin-top: 12px; }
+.threshold-editing label { display: inline-block; margin-right: 8px; font-size: 13px; }
+.threshold-editing input { width: 100px; height: 30px; padding: 4px 6px; border: 1px solid #a0aec0; border-radius: 4px; font-size: 13px; }
+.threshold-editing span { margin-left: 4px; color: #596a81; font-size: 13px; }
+.threshold-editing button { margin-top: 8px; }
 .info-banner.amber-banner { border-color: #f1e5cc; color: #bd9148; background: #fff9ee; }
 .info-banner.amber-banner b { color: #98743a; }.info-banner.amber-banner p { color: #a6926f; }
 
