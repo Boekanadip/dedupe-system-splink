@@ -1057,26 +1057,119 @@ def read_upload_frame(content, suffix):
     )
 
 
+DATASET_IMPORTANT_COLUMNS = {
+    "record_id": "Penanda unik tiap baris. Boleh nama lain, tapi harus dipetakan ke record_id.",
+    "first_name": "Nama depan. Membantu pencocokan.",
+    "last_name": "Nama belakang. Membantu pencocokan.",
+}
+DATASET_HELPFUL_COLUMNS = ["email", "phone", "dob", "city", "state", "country", "address"]
+
+
+def build_dataset_schema_report(frame, mapping=None, source_columns=None):
+    source_columns = [str(c) for c in (source_columns or frame.columns)]
+    mapped_columns = [str(c) for c in frame.columns]
+    mapping = mapping or {}
+    issues = []
+
+    if frame.empty:
+        issues.append({
+            "level": "red",
+            "code": "empty",
+            "message": "File tidak punya baris data.",
+            "hint": "Cek isi file lalu upload ulang.",
+        })
+
+    has_record_id = "record_id" in frame.columns
+    id_mapped = "record_id" in {str(v) for v in mapping.values()} or "record_id" in source_columns
+    if not has_record_id:
+        issues.append({
+            "level": "red",
+            "code": "missing_record_id",
+            "message": "Belum ada kolom penanda unik baris (id).",
+            "hint": "Pilih kolom id di pemetaan kolom, misalnya rcd_id dipetakan ke record_id. Jika tidak ada, sistem bisa membuat id otomatis.",
+        })
+    elif not id_mapped:
+        issues.append({
+            "level": "yellow",
+            "code": "generated_record_id",
+            "message": "Kolom id tidak ditemukan, jadi sistem membuat id otomatis.",
+            "hint": "Kalau file punya kolom id (misalnya rcd_id), petakan ke record_id supaya hasil lebih konsisten.",
+        })
+
+    missing_name = [c for c in ("first_name", "last_name") if c not in frame.columns]
+    if missing_name:
+        issues.append({
+            "level": "yellow",
+            "code": "missing_name_columns",
+            "message": "Kolom nama belum lengkap: " + ", ".join(missing_name) + ".",
+            "hint": "Pemetaan kolom nama membantu hasil dedup lebih baik.",
+        })
+
+    missing_helpful = [c for c in DATASET_HELPFUL_COLUMNS if c not in frame.columns]
+    if missing_helpful:
+        issues.append({
+            "level": "yellow",
+            "code": "missing_helpful_columns",
+            "message": "Kolom tambahan belum ada: " + ", ".join(missing_helpful) + ".",
+            "hint": "Kolom ini tidak wajib, tapi bisa menaikkan kualitas hasil.",
+        })
+
+    unknown_columns = [c for c in mapped_columns if c not in set(DATASET_IMPORTANT_COLUMNS) | set(DATASET_HELPFUL_COLUMNS) | {"source_id"}]
+    # kolom asli yang tidak dipetakan ke target dikenal tetap boleh ada
+    if unknown_columns:
+        issues.append({
+            "level": "yellow",
+            "code": "extra_columns",
+            "message": "Ada kolom di luar daftar yang dikenali: " + ", ".join(unknown_columns[:8]) + ("..." if len(unknown_columns) > 8 else "") + ".",
+            "hint": "Kolom ini tetap disimpan, tapi tidak dipakai langsung oleh pencocokan utama.",
+        })
+
+    duplicate_record_id = 0
+    empty_record_id = 0
+    if has_record_id:
+        record_ids = frame["record_id"].astype("string").str.strip()
+        empty_record_id = int((record_ids.isna() | (record_ids == "")).sum())
+        duplicate_record_id = int(record_ids.duplicated().sum())
+        if empty_record_id > 0:
+            issues.append({
+                "level": "red",
+                "code": "empty_record_id",
+                "message": f"Ada {empty_record_id} baris tanpa id.",
+                "hint": "Isi id yang kosong atau pakai kolom id lain.",
+            })
+        if duplicate_record_id > 0:
+            issues.append({
+                "level": "red",
+                "code": "duplicate_record_id",
+                "message": f"Ada {duplicate_record_id} id yang duplikat.",
+                "hint": "Id tiap baris harus unik.",
+            })
+
+    has_red = any(i["level"] == "red" for i in issues)
+    has_yellow = any(i["level"] == "yellow" for i in issues)
+    status = "red" if has_red else "yellow" if has_yellow else "green"
+    status_label = {"green": "Aman", "yellow": "Perlu dicek", "red": "Belum bisa dipakai"}[status]
+    return {
+        "status": status,
+        "status_label": status_label,
+        "can_process": not has_red,
+        "issues": issues,
+        "source_columns": source_columns,
+        "mapped_columns": mapped_columns,
+        "mapping": {str(k): str(v) for k, v in mapping.items()},
+        "row_count": int(len(frame)),
+        "duplicate_record_id": duplicate_record_id,
+        "empty_record_id": empty_record_id,
+        "missing_important_columns": [c for c in DATASET_IMPORTANT_COLUMNS if c not in frame.columns],
+        "missing_helpful_columns": missing_helpful,
+    }
+
+
 def validate_dataset_frame(frame):
-    if frame.empty:
-        raise HTTPException(status_code=422, detail="Dataset contains no rows")
-    required_columns = {"record_id", "first_name", "last_name"}
-    missing_columns = sorted(required_columns - set(frame.columns))
-    if missing_columns:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Dataset is missing required columns: {', '.join(missing_columns)}",
-        )
-    
-    frame = frame.dropna(subset=["record_id"])
-    frame = frame[frame["record_id"].astype("string").str.strip() != ""]
-    if frame.empty:
-        raise HTTPException(status_code=422, detail="Dataset contains missing record_id values")
-    
-    record_ids = frame["record_id"].astype("string").str.strip()
-    if record_ids.duplicated().any():
-        raise HTTPException(status_code=422, detail="Dataset contains duplicate record_id values")
-    
+    report = build_dataset_schema_report(frame)
+    if not report["can_process"]:
+        red_messages = [i["message"] for i in report["issues"] if i["level"] == "red"]
+        raise HTTPException(status_code=422, detail=" ".join(red_messages) or "Dataset tidak bisa dipakai.")
     return frame
 
 
@@ -1093,6 +1186,33 @@ def suggest_column_mapping(columns):
     for canonical, source in COLUMN_MAP.items():
         aliases.setdefault(canonical, canonical)
         aliases.setdefault(source, canonical)
+    # Alias umum untuk nama kolom yang sering beda.
+    aliases.update({
+        "record_id": "record_id",
+        "recordid": "record_id",
+        "rcd_id": "record_id",
+        "rcdid": "record_id",
+        "rec_id": "record_id",
+        "recid": "record_id",
+        "id": "record_id",
+        "customer_id": "record_id",
+        "customerid": "record_id",
+        "cust_id": "record_id",
+        "nama_depan": "first_name",
+        "namadepan": "first_name",
+        "nama_belakang": "last_name",
+        "namabelakang": "last_name",
+        "nama": "first_name",
+        "email_address": "email",
+        "no_hp": "phone",
+        "nomor_hp": "phone",
+        "telepon": "phone",
+        "tanggal_lahir": "dob",
+        "kota": "city",
+        "provinsi": "state",
+        "negara": "country",
+        "alamat": "address",
+    })
     normalized = str.maketrans({" ": "_", "-": "_"})
     mapping = {}
     for column in columns:
@@ -2235,11 +2355,103 @@ def _is_loopback_database_host(host):
 @app.get("/api/datasets")
 def list_datasets(request: Request):
     require_api_key(request)
-    if not DATASET_REGISTRY_PATH.exists():
-        return JSONResponse({"datasets": [], "total": 0})
+    registry = read_dataset_registry()
+    datasets = registry.get("datasets", [])
+    return JSONResponse({"datasets": datasets, "total": len(datasets)})
+
+
+def _get_dataset_or_404(dataset_id: str):
+    registry = read_dataset_registry()
+    for dataset in registry.get("datasets", []):
+        if dataset.get("id") == dataset_id:
+            return dataset, registry
+    raise HTTPException(status_code=404, detail="Dataset not found")
+
+
+@app.get("/api/datasets/{dataset_id}")
+def get_dataset(dataset_id: str, request: Request):
+    require_api_key(request)
+    dataset, _ = _get_dataset_or_404(dataset_id)
+    return JSONResponse({"dataset": dataset})
+
+
+@app.get("/api/datasets/{dataset_id}/schema")
+def get_dataset_schema(dataset_id: str, request: Request):
+    require_api_key(request)
+    dataset, _ = _get_dataset_or_404(dataset_id)
+    file_path = DATASET_UPLOAD_DIR / dataset.get("filename", f"{dataset_id}.csv")
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Dataset file not found")
+    suffix = file_path.suffix.lower()
+    frame = pd.read_parquet(file_path) if suffix == ".parquet" else pd.read_csv(file_path)
+    report = build_dataset_schema_report(
+        frame,
+        mapping=dataset.get("column_mapping") or {},
+        source_columns=dataset.get("source_columns") or [str(c) for c in frame.columns],
+    )
+    return JSONResponse({"dataset_id": dataset_id, "schema_report": report, "dataset": dataset})
+
+
+@app.post("/api/datasets/{dataset_id}/remap")
+async def remap_dataset(dataset_id: str, request: Request):
+    require_api_key(request)
+    body = await request.json()
+    mapping = body.get("column_mapping")
+    if mapping is None or not isinstance(mapping, dict):
+        raise HTTPException(status_code=422, detail="column_mapping must be an object")
+
+    dataset, registry = _get_dataset_or_404(dataset_id)
+    source_name = dataset.get("source_filename") or dataset.get("filename")
+    if not source_name:
+        raise HTTPException(status_code=404, detail="Dataset source file not found")
+    source_path = DATASET_UPLOAD_DIR / source_name
+    if not source_path.exists():
+        # fallback ke file kerja lama
+        source_path = DATASET_UPLOAD_DIR / dataset.get("filename", f"{dataset_id}.csv")
+    if not source_path.exists():
+        raise HTTPException(status_code=404, detail="Dataset source file not found")
+
+    suffix = source_path.suffix.lower()
+    frame = pd.read_parquet(source_path) if suffix == ".parquet" else pd.read_csv(source_path)
+    source_columns = [str(c) for c in frame.columns]
+    validate_column_mapping(mapping, frame.columns)
+    mapped = prepare_upload_frame(frame, mapping)
+    mapped = validate_dataset_frame(mapped)
+    schema_report = build_dataset_schema_report(mapped, mapping=mapping, source_columns=source_columns)
+
+    # simpan hasil remap sebagai file kerja
+    work_name = dataset.get("filename") or f"{dataset_id}{suffix}"
+    work_path = DATASET_UPLOAD_DIR / work_name
+    suffix_work = Path(work_name).suffix.lower() or suffix
+    if suffix_work == ".parquet":
+        mapped.to_parquet(work_path, index=False)
+    else:
+        mapped.to_csv(work_path, index=False)
+
+    updated = {
+        **dataset,
+        "rows": len(mapped),
+        "columns": len(mapped.columns),
+        "status": "Validated",
+        "schema_status": schema_report["status"],
+        "schema_status_label": schema_report["status_label"],
+        "column_mapping": {str(k): str(v) for k, v in mapping.items()},
+        "source_columns": source_columns,
+        "schema_report": schema_report,
+        "updated": datetime.now(timezone.utc).isoformat(),
+    }
+    datasets = registry.get("datasets", [])
+    for i, item in enumerate(datasets):
+        if item.get("id") == dataset_id:
+            datasets[i] = updated
+            break
+    registry["datasets"] = datasets
+    DATASET_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DATASET_REGISTRY_PATH.with_suffix(".tmp.json")
     import json
-    registry = json.loads(DATASET_REGISTRY_PATH.read_text(encoding="utf-8"))
-    return JSONResponse({"datasets": registry.get("datasets", []), "total": len(registry.get("datasets", []))})
+    tmp.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+    os.replace(tmp, DATASET_REGISTRY_PATH)
+    return JSONResponse({"status": "remapped", "dataset": updated, "schema_report": schema_report})
 
 
 SUPABASE_TABLES = [
@@ -3005,40 +3217,49 @@ def supabase_entities(
 
                 cur.execute(
                     f"""
+                    WITH member_counts AS (
+                        SELECT mem.entity_id, COUNT(*)::int AS member_count
+                        FROM public.entity_membership mem
+                        WHERE (%s::uuid IS NULL OR mem.run_id = %s::uuid)
+                        GROUP BY mem.entity_id
+                    ),
+                    scoped_entities AS (
+                        SELECT
+                            em.entity_id,
+                            em.master_record_id,
+                            em.entity_status,
+                            em.created_at,
+                            em.updated_at,
+                            COALESCE(mc_cnt.member_count, 0) AS member_count
+                        FROM public.entity_map em
+                        LEFT JOIN member_counts mc_cnt ON mc_cnt.entity_id = em.entity_id
+                        WHERE {where_sql}
+                    )
                     SELECT
-                        em.entity_id,
-                        em.master_record_id,
-                        em.entity_status,
-                        em.created_at,
-                        em.updated_at,
+                        se.entity_id,
+                        se.master_record_id,
+                        se.entity_status,
+                        se.created_at,
+                        se.updated_at,
                         mc.first_name,
                         mc.last_name,
                         mc.email,
                         mc.phone_number,
                         mc.city,
-                        (
-                            SELECT COUNT(*) FROM public.entity_membership mem
-                            WHERE mem.entity_id = em.entity_id
-                              AND (%s::uuid IS NULL OR mem.run_id = %s::uuid)
-                        ) as member_count
-                    FROM public.entity_map em
+                        se.member_count
+                    FROM scoped_entities se
                     LEFT JOIN public.master_customer_current mc
-                        ON em.master_record_id = mc.source_record_id
+                        ON se.master_record_id = mc.source_record_id
                        AND (%s::uuid IS NULL OR mc.run_id = %s::uuid)
-                    WHERE {where_sql}
-                      AND (
-                          SELECT COUNT(*) FROM public.entity_membership mem
-                          WHERE mem.entity_id = em.entity_id
-                            AND (%s::uuid IS NULL OR mem.run_id = %s::uuid)
-                      ) >= %s
-                    ORDER BY member_count DESC, em.entity_id
+                    WHERE se.member_count >= %s
+                    ORDER BY se.member_count DESC, se.entity_id
                     LIMIT %s
                     """,
                     [
                         active_run, active_run,
-                        active_run, active_run,
                         *params,
-                        active_run, active_run, min_members,
+                        active_run, active_run,
+                        min_members,
                         limit,
                     ],
                 )
@@ -3050,32 +3271,37 @@ def supabase_entities(
 
                 cur.execute(
                     f"""
-                    SELECT COUNT(*) FROM public.entity_map em WHERE {where_sql}
+                    WITH member_counts AS (
+                        SELECT mem.entity_id, COUNT(*)::int AS member_count
+                        FROM public.entity_membership mem
+                        WHERE (%s::uuid IS NULL OR mem.run_id = %s::uuid)
+                        GROUP BY mem.entity_id
+                    ),
+                    scoped_entities AS (
+                        SELECT em.entity_id, COALESCE(mc_cnt.member_count, 0) AS member_count
+                        FROM public.entity_map em
+                        LEFT JOIN member_counts mc_cnt ON mc_cnt.entity_id = em.entity_id
+                        WHERE {where_sql}
+                    )
+                    SELECT
+                        COUNT(*)::int AS total_entities,
+                        COUNT(*) FILTER (WHERE member_count >= 2)::int AS total_clusters
+                    FROM scoped_entities
                     """,
-                    params,
+                    [active_run, active_run, *params],
                 )
-                total_entities = int(cur.fetchone()[0])
+                count_row = cur.fetchone()
+                total_entities = int(count_row[0] or 0)
+                total_clusters = int(count_row[1] or 0)
+
                 cur.execute(
-                    f"""
-                    SELECT COUNT(*) FROM public.entity_map em
-                    WHERE {where_sql}
-                      AND (
-                          SELECT COUNT(*) FROM public.entity_membership mem
-                          WHERE mem.entity_id = em.entity_id
-                            AND (%s::uuid IS NULL OR mem.run_id = %s::uuid)
-                      ) >= 2
-                    """,
-                    [*params, active_run, active_run],
-                )
-                total_clusters = int(cur.fetchone()[0])
-                cur.execute(
-                    f"""
-                    SELECT COUNT(*) FROM public.entity_membership mem
+                    """
+                    SELECT COUNT(*)::int FROM public.entity_membership mem
                     WHERE (%s::uuid IS NULL OR mem.run_id = %s::uuid)
                     """,
                     [active_run, active_run],
                 )
-                total_records = int(cur.fetchone()[0])
+                total_records = int(cur.fetchone()[0] or 0)
 
         records = []
         for r in rows:
@@ -3206,8 +3432,13 @@ def rebuild_entity_map(request: Request, run_id: str = Query(None)):
             detail="No run_id specified and no default run found. Provide run_id parameter.",
         )
     result = build_entity_map_from_run(target_run)
+    if result is None and not run_id:
+        fallback = _get_default_run_id()
+        if fallback and fallback != target_run:
+            target_run = fallback
+            result = build_entity_map_from_run(target_run)
     if result is None:
-        raise HTTPException(status_code=404, detail="No predictions found for run_id")
+        raise HTTPException(status_code=404, detail=f"Tidak ada data prediksi untuk run_id {target_run}")
     return JSONResponse({"status": "rebuilt", "run_id": target_run, **result})
 
 
@@ -3431,11 +3662,15 @@ async def inspect_upload(request: Request, file: UploadFile = File(...)):
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Invalid dataset file: {exc}")
     columns = [str(column) for column in frame.columns]
+    suggested = suggest_column_mapping(columns)
+    preview_frame = prepare_upload_frame(frame.copy(), suggested)
+    schema_report = build_dataset_schema_report(preview_frame, mapping=suggested, source_columns=columns)
     return JSONResponse({
         "columns": columns,
         "rows": len(frame),
         "targets": upload_targets(),
-        "suggested_mapping": suggest_column_mapping(columns),
+        "suggested_mapping": suggested,
+        "schema_report": schema_report,
     })
 
 
@@ -3462,44 +3697,57 @@ async def upload_dataset(
     DATASET_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     dataset_id = f"DS-{uuid.uuid4().hex[:8].upper()}"
     target = DATASET_UPLOAD_DIR / f"{dataset_id}{suffix}"
+    source_target = DATASET_UPLOAD_DIR / f"{dataset_id}__source{suffix}"
     target.write_bytes(content)
+    source_target.write_bytes(content)
     try:
         frame = read_upload_frame(content, suffix)
+        source_columns = [str(c) for c in frame.columns]
         if mapping is not None:
             validate_column_mapping(mapping, frame.columns)
-            
+
         # Apply mapping first
         frame = prepare_upload_frame(frame, mapping)
         if suffix == ".parquet":
             frame.to_parquet(target, index=False)
         else:
             frame.to_csv(target, index=False)
-        
+
         # Then validate final frame structure
         frame = validate_dataset_frame(frame)
+        schema_report = build_dataset_schema_report(frame, mapping=mapping, source_columns=source_columns)
 
         dataset = {
             "id": dataset_id,
             "name": file.filename,
             "filename": target.name,
+            "source_filename": source_target.name,
             "rows": len(frame),
             "columns": len(frame.columns),
             "status": "Validated",
+            "schema_status": schema_report["status"],
+            "schema_status_label": schema_report["status_label"],
+            "column_mapping": {str(k): str(v) for k, v in (mapping or {}).items()},
+            "source_columns": source_columns,
+            "schema_report": schema_report,
             "updated": datetime.now(timezone.utc).isoformat(),
         }
     except HTTPException:
         target.unlink(missing_ok=True)
+        source_target.unlink(missing_ok=True)
         raise
     except Exception as exc:
         target.unlink(missing_ok=True)
+        source_target.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=f"Invalid dataset file: {exc}")
 
     try:
         register_dataset(dataset)
     except HTTPException:
         target.unlink(missing_ok=True)
+        source_target.unlink(missing_ok=True)
         raise
-    return JSONResponse({"status": "uploaded", "dataset": dataset})
+    return JSONResponse({"status": "uploaded", "dataset": dataset, "schema_report": schema_report})
 
 
 def sync_predictions_to_supabase(predictions, run_id=None):
@@ -5351,7 +5599,7 @@ def save_outputs(data: dict, request: Request):
 
 @app.post("/api/model/thresholds")
 async def save_model_thresholds(request: Request):
-    """Simpan threshold_match dan threshold_review ke models/latest.json."""
+    """Simpan threshold_match dan threshold_review ke model aktif."""
     require_api_key(request)
     body = {}
     try:
@@ -5364,20 +5612,41 @@ async def save_model_thresholds(request: Request):
         raise HTTPException(status_code=400, detail="threshold_match and threshold_review are required")
     if not (0 <= float(threshold_match) <= 1) or not (0 <= float(threshold_review) <= 1):
         raise HTTPException(status_code=400, detail="thresholds must be between 0 and 1")
-    # Tulis ke models/latest.json
-    MODEL_PATH = Path(__file__).parent.parent / "models" / "latest.json"
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if MODEL_PATH.exists():
+    if float(threshold_review) > float(threshold_match):
+        raise HTTPException(status_code=400, detail="threshold_review must be <= threshold_match")
+
+    if not MODEL_PATH.exists():
+        raise HTTPException(status_code=404, detail="No active model found")
+
+    try:
+        model_data = json.loads(MODEL_PATH.read_text())
+    except Exception:
+        model_data = {}
+
+    model_dir = Path(model_data.get("path", "")) if model_data.get("path") else None
+    if model_dir is None or not model_dir.exists():
+        version = model_data.get("version") or model_data.get("model_version")
+        if version:
+            model_dir = Path(__file__).parent.parent / "models" / str(version)
+    if model_dir is None or not model_dir.exists():
+        raise HTTPException(status_code=404, detail="Active model directory not found")
+
+    thresholds_path = model_dir / "thresholds.json"
+    thresholds = {}
+    if thresholds_path.exists():
         try:
-            existing = json.loads(MODEL_PATH.read_text())
+            thresholds = json.loads(thresholds_path.read_text())
         except Exception:
-            existing = {}
-    else:
-        existing = {}
-    existing["threshold_match"] = float(threshold_match)
-    existing["threshold_review"] = float(threshold_review)
-    existing["updated_at"] = datetime.now(timezone.utc).isoformat()
-    MODEL_PATH.write_text(json.dumps(existing, indent=2))
+            thresholds = {}
+    thresholds["match_threshold"] = float(threshold_match)
+    thresholds["review_threshold"] = float(threshold_review)
+    thresholds_path.write_text(json.dumps(thresholds, indent=2))
+
+    model_data["threshold_match"] = float(threshold_match)
+    model_data["threshold_review"] = float(threshold_review)
+    model_data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    MODEL_PATH.write_text(json.dumps(model_data, indent=2))
+
     return JSONResponse({"status": "saved", "threshold_match": float(threshold_match), "threshold_review": float(threshold_review)})
 
 

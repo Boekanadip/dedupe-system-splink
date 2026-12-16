@@ -35,6 +35,12 @@ export const dedupApi = {
   getStats: () => apiRequest("/api/stats"),
   getModelInfo: () => apiRequest("/api/model/info"),
 
+  saveModelThresholds: ({ threshold_match, threshold_review }) =>
+    apiRequest("/api/model/thresholds", {
+      method: "POST",
+      body: JSON.stringify({ threshold_match, threshold_review }),
+    }),
+
   getPredictions: ({ decision, q, page = 1, perPage = 50 } = {}) => {
     const query = new URLSearchParams({ page: String(page), per_page: String(perPage) });
     if (decision) query.set("decision", decision);
@@ -89,6 +95,13 @@ export const dedupApi = {
     }),
 
   getDatasets: () => apiRequest("/api/datasets"),
+  getDataset: (id) => apiRequest(`/api/datasets/${encodeURIComponent(id)}`),
+  getDatasetSchema: (id) => apiRequest(`/api/datasets/${encodeURIComponent(id)}/schema`),
+  remapDataset: (id, mapping = {}) =>
+    apiRequest(`/api/datasets/${encodeURIComponent(id)}/remap`, {
+      method: "POST",
+      body: JSON.stringify({ column_mapping: mapping }),
+    }),
 
   inspectUpload: async (file) => {
     const form = new FormData();

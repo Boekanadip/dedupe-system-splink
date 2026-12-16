@@ -68,20 +68,23 @@ const toDatasetRow = dataset => ({
   source: dataset.source || 'File upload',
   rows: dataset.rows,
   columns: dataset.columns,
-  size: '—',
+  size: '-',
   status: dataset.status,
+  schemaStatus: dataset.schema_status_label || dataset.schema_status || '-',
+  schemaStatusCode: dataset.schema_status || '',
   updated: dataset.updated
     ? new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(dataset.updated))
-    : '—',
+    : '-',
+  raw: dataset,
 })
 const cx = (...values) => values.filter(Boolean).join(' ')
 
 function StatusPill({ value }) {
   const state = String(value || '').toLowerCase()
-  const type = state === 'healthy' || state === 'ok' || state === 'available' || state === 'evaluated' || state === 'enabled' ? 'good'
+  const type = state === 'healthy' || state === 'ok' || state === 'available' || state === 'evaluated' || state === 'enabled' || state === 'aman' || state === 'green' ? 'good'
     : state.includes('complete') || state === 'validated' || state === 'connected' || state === 'active' || state === 'match' ? 'good'
-    : state.includes('review') || state.includes('mapping') || state === 'draft' || state.includes('pending') || state === 'planned' || state === 'warning' || state === 'stale' || state === 'success' ? 'warning'
-    : state.includes('fail') || state.includes('error') || state === 'disconnected' || state === 'missing' || state === 'unknown' || state === 'invalid' || state === 'disabled' ? 'bad'
+    : state.includes('review') || state.includes('mapping') || state === 'draft' || state.includes('pending') || state === 'planned' || state === 'warning' || state === 'stale' || state === 'success' || state === 'perlu dicek' || state === 'yellow' ? 'warning'
+    : state.includes('fail') || state.includes('error') || state === 'disconnected' || state === 'missing' || state === 'unknown' || state === 'invalid' || state === 'disabled' || state === 'belum bisa dipakai' || state === 'red' ? 'bad'
     : state === 'rebuilt' || state === 'ingested' || state === 'uploaded' || state === 'saved' ? 'good'
     : state === 'duplicate' || state === 'not_run' ? 'warning' : 'neutral'
   return <span className={`status-pill ${type}`}><i />{value}</span>
@@ -554,7 +557,7 @@ const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
     'first_name_std', 'last_name_std',
     'email_std', 'phone_std',
     'address_std', 'city_std', 'state_std', 'country_std',
-    'dob_std', 'dob_year_std',
+    'dob_std',
   ]
   const [connectionName, setConnectionName] = useState('Analytics PostgreSQL')
   const [connectionStatus, setConnectionStatus] = useState('Not tested')
@@ -646,6 +649,12 @@ const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
   const [mappingPreview, setMappingPreview] = useState(null)
   const [mappingOpen, setMappingOpen] = useState(false)
   const [mappingBusy, setMappingBusy] = useState(false)
+  const [datasetDetailId, setDatasetDetailId] = useState('')
+  const [datasetDetail, setDatasetDetail] = useState(null)
+  const [datasetDetailLoading, setDatasetDetailLoading] = useState(false)
+  const [datasetRemapOpen, setDatasetRemapOpen] = useState(false)
+  const [datasetRemapBusy, setDatasetRemapBusy] = useState(false)
+  const [datasetRemapMapping, setDatasetRemapMapping] = useState({})
   const [settingsLoading, setSettingsLoading] = useState(true)
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
@@ -1137,6 +1146,10 @@ const loadLive = async () => {
       ])
       setModelVersions(Array.isArray(versionsRes) ? versionsRes : [])
       setModelInfo(infoRes || null)
+      if (infoRes && !thresholdEditing) {
+        if (typeof infoRes.threshold_match === 'number') setThresholdMatch(infoRes.threshold_match)
+        if (typeof infoRes.threshold_review === 'number') setThresholdReview(infoRes.threshold_review)
+      }
     } catch (e) {
       flash(`Failed to load model data: ${e.message || e}`)
     }
@@ -1215,6 +1228,26 @@ const loadLive = async () => {
       setMappingBusy(false)
     }
   }
+  const computeLocalSchemaReport = (columns, mapping) => {
+    const sourceColumns = columns || []
+    const mappedTargets = new Set(Object.values(mapping || {}).filter(Boolean))
+    const idMapped = mappedTargets.has('record_id') || sourceColumns.includes('record_id')
+    const missingName = ['first_name', 'last_name'].filter(c => !mappedTargets.has(c) && !sourceColumns.includes(c))
+    const helpful = ['email', 'phone', 'dob', 'city', 'state', 'country', 'address']
+    const missingHelpful = helpful.filter(c => !mappedTargets.has(c) && !sourceColumns.includes(c))
+    const issues = []
+    if (!idMapped) {
+      issues.push({ level: 'yellow', message: 'Kolom id belum dipetakan. Sistem akan membuat id otomatis.', hint: 'Kalau file punya kolom id seperti rcd_id, petakan ke record_id.' })
+    }
+    if (missingName.length) issues.push({ level: 'yellow', message: `Kolom nama belum lengkap: ${missingName.join(', ')}.`, hint: 'Pemetaan nama membantu hasil lebih baik.' })
+    if (missingHelpful.length) issues.push({ level: 'yellow', message: `Kolom tambahan belum ada: ${missingHelpful.join(', ')}.`, hint: 'Tidak wajib, tapi membantu kualitas hasil.' })
+    const unknownCount = sourceColumns.filter(c => !['record_id','first_name','last_name','email','phone','dob','city','state','country','address'].includes((mapping||{})[c] || c)).length
+    if (unknownCount > 0) issues.push({ level: 'yellow', message: `Ada ${unknownCount} kolom yang belum dikenali sistem.`, hint: 'Kolom tetap disimpan. Kalau perlu, petakan ke kolom yang sesuai.' })
+    const hasRed = issues.some(i => i.level === 'red')
+    const hasYellow = issues.some(i => i.level === 'yellow')
+    return { status: hasRed ? 'red' : hasYellow ? 'yellow' : 'green', status_label: hasRed ? 'Belum bisa dipakai' : hasYellow ? 'Perlu dicek' : 'Aman', issues, can_process: !hasRed }
+  }
+
   const confirmMapping = async () => {
     if (!mappingPreview) return
     setMappingBusy(true)
@@ -1225,11 +1258,57 @@ const loadLive = async () => {
       setDatasets(current => [toDatasetRow(uploaded.dataset), ...current.filter(item => item.id !== uploaded.dataset.id)])
       setMappingOpen(false)
       setMappingPreview(null)
-      flash(`${mappingPreview.file.name} uploaded and validated by FastAPI.`)
+      flash(`${mappingPreview.file.name} berhasil diupload. Status schema: ${uploaded.schema_report?.status_label || 'tersimpan'}.`)
     } catch (error) {
       flash(`Gagal mengunggah dataset: ${error.message || error}`)
     } finally {
       setMappingBusy(false)
+    }
+  }
+
+  const openDatasetDetail = async (datasetId) => {
+    setDatasetDetailId(datasetId)
+    setDatasetDetailLoading(true)
+    try {
+      const res = await dedupApi.getDatasetSchema(datasetId)
+      setDatasetDetail(res)
+    } catch (error) {
+      flash(`Gagal memuat detail dataset: ${error.message || error}`)
+      setDatasetDetail(null)
+    } finally {
+      setDatasetDetailLoading(false)
+    }
+  }
+
+  const openDatasetRemap = () => {
+    if (!datasetDetail?.dataset) return
+    const mapping = datasetDetail.dataset.column_mapping || {}
+    const sourceColumns = datasetDetail.dataset.source_columns || datasetDetail.schema_report?.source_columns || []
+    if (!sourceColumns.length) {
+      flash('Dataset ini belum punya daftar kolom asli. Upload ulang dataset sekali agar pemetaan ulang bisa dipakai.')
+      return
+    }
+    const initial = {}
+    sourceColumns.forEach(col => { if (mapping[col]) initial[col] = mapping[col] })
+    setDatasetRemapMapping(initial)
+    setDatasetRemapOpen(true)
+  }
+
+  const submitDatasetRemap = async () => {
+    if (!datasetDetail?.dataset?.id) return
+    setDatasetRemapBusy(true)
+    try {
+      const res = await dedupApi.remapDataset(datasetDetail.dataset.id, datasetRemapMapping)
+      const updated = res.dataset
+      setBackendDatasets(current => current.map(d => d.id === updated.id ? updated : d))
+      setDatasets(current => current.map(d => d.id === updated.id ? toDatasetRow(updated) : d))
+      setDatasetDetail({ dataset: updated, schema_report: res.schema_report, dataset_id: updated.id })
+      setDatasetRemapOpen(false)
+      flash(`Pemetaan kolom diperbarui. Status schema: ${res.schema_report?.status_label || 'tersimpan'}.`)
+    } catch (error) {
+      flash(`Gagal remap kolom: ${error.message || error}`)
+    } finally {
+      setDatasetRemapBusy(false)
     }
   }
   const importDatabaseTable = async (table) => {
@@ -2411,6 +2490,11 @@ const loadLive = async () => {
             { key: "columns", label: "Columns", className: "numeric" },
             { key: "size", label: "Size" },
             {
+              key: "schemaStatus",
+              label: "Schema",
+              render: (r) => <StatusPill value={r.schemaStatus || '-'} />,
+            },
+            {
               key: "status",
               label: "Validation",
               render: (r) => <StatusPill value={r.status} />,
@@ -2423,9 +2507,7 @@ const loadLive = async () => {
                 <button
                   className="row-action"
                   aria-label={`Detail dataset ${r.name}`}
-                  onClick={() =>
-                    flash(`${r.name}: dataset detail panel is planned.`)
-                  }
+                  onClick={() => openDatasetDetail(r.id)}
                 >
                   <MoreHorizontal size={17} />
                 </button>
@@ -2449,14 +2531,65 @@ const loadLive = async () => {
           </div>
         </div>
       </Card>
+      <Card>
+        <div className="panel-header">
+          <div>
+            <span className="section-kicker">PEMERIKSAAN DATASET</span>
+            <h2>Struktur dan pemetaan kolom</h2>
+            <p>Periksa kesiapan struktur data sebelum dataset diproses.</p>
+          </div>
+          {datasetDetail?.dataset ? (
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <StatusPill value={datasetDetail.schema_report?.status_label || datasetDetail.dataset.schema_status_label || '-'} />
+              <Button onClick={openDatasetRemap}>Pemetaan ulang kolom</Button>
+            </div>
+          ) : null}
+        </div>
+        {datasetDetailLoading ? <p className="muted">Memuat detail dataset...</p> : null}
+        {!datasetDetailLoading && !datasetDetail ? (
+          <p className="muted">Pilih dataset dari tabel untuk melihat hasil pemeriksaan.</p>
+        ) : null}
+        {datasetDetail?.dataset ? (
+          <div className="detail-grid">
+            <div className="detail-card">
+              <b>{datasetDetail.dataset.name}</b>
+              <p>ID: {datasetDetail.dataset.id}</p>
+              <p>Baris: {datasetDetail.dataset.rows}</p>
+              <p>Kolom: {datasetDetail.dataset.columns}</p>
+              <p>Status schema: {datasetDetail.schema_report?.status_label || '-'}</p>
+            </div>
+            <div className="detail-card">
+              <b>Pemetaan kolom saat ini</b>
+              {Object.keys(datasetDetail.dataset.column_mapping || {}).length ? (
+                <ul className="plain-list">
+                  {Object.entries(datasetDetail.dataset.column_mapping || {}).map(([from, to]) => (
+                    <li key={from}>{from} {'->'} {to}</li>
+                  ))}
+                </ul>
+              ) : <p className="muted">Belum ada pemetaan kolom tersimpan.</p>}
+            </div>
+            <div className="detail-card">
+              <b>Hasil pemeriksaan</b>
+              {(datasetDetail.schema_report?.issues || []).length ? (
+                <ul className="plain-list">
+                  {(datasetDetail.schema_report.issues || []).map((issue, idx) => (
+                    <li key={idx}>
+                      <StatusPill value={issue.level === 'red' ? 'Belum bisa dipakai' : issue.level === 'yellow' ? 'Perlu dicek' : 'Aman'} /> {issue.message}
+                      {issue.hint ? <div className="muted">{issue.hint}</div> : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="muted">Tidak ada masalah.</p>}
+            </div>
+          </div>
+        ) : null}
+      </Card>
       <div className="info-banner">
         <ShieldCheck size={17} />
         <div>
-          <b>Validation is separate from processing</b>
+          <b>Ketentuan pemrosesan</b>
           <p>
-            Only validated datasets should be selectable for a production run.
-            Column mapping and source schema checks will be handled by the
-            backend.
+            Dataset dengan status Belum bisa dipakai tidak dapat diproses. Dataset dengan status Perlu dicek dapat diproses, tetapi perlu ditinjau lebih dulu. Jika nama kolom berbeda, misalnya rcd_id, gunakan Pemetaan kolom atau Pemetaan ulang kolom.
           </p>
         </div>
       </div>
@@ -3025,41 +3158,44 @@ const loadLive = async () => {
               Conflicts <span>{conflicts.length}</span>
             </button>
           </div>
-          {entityTab === 'conflicts' && (
-            <div className="table-toolbar review-toolbar">
-              <div className="select-wrap">
-                <Filter size={14}/>
-                <select aria-label="Filter conflicts by status" value={conflictStatus} onChange={event => setConflictStatus(event.target.value)}>
-                  <option value="">Semua status</option>
-                  <option value="OPEN">OPEN</option>
-                  <option value="RESOLVED">RESOLVED</option>
-                  <option value="DISMISSED">DISMISSED</option>
-                </select>
-              </div>
-              <div className="select-wrap">
-                <Filter size={14}/>
-                <select aria-label="Filter conflicts by type" value={conflictType} onChange={event => setConflictType(event.target.value)}>
-                  <option value="">Semua jenis</option>
-                  <option value="PHONE_FORMAT_VARIATION">PHONE_FORMAT_VARIATION</option>
-                  <option value="EMAIL_ALIAS_VARIATION">EMAIL_ALIAS_VARIATION</option>
-                </select>
-              </div>
-              <div className="select-wrap">
-                <Filter size={14}/>
-                <select aria-label="Pilih run untuk remap" value={remapRunId} onChange={event => setRemapRunId(event.target.value)}>
-                  <option value="">Semua run</option>
-                  {runs.map(r => <option key={r.id} value={r.id}>{r.id}</option>)}
-                </select>
-              </div>
-              <button
-                className="button positive"
-                onClick={() => remapEntityMap(remapRunId)}
-                disabled={remapRunning}
-              >
-                {remapRunning ? 'Membangun…' : 'Remap Entity Map'}
-              </button>
+          <div className="table-toolbar review-toolbar">
+            {entityTab === 'conflicts' && (
+              <>
+                <div className="select-wrap">
+                  <Filter size={14}/>
+                  <select aria-label="Filter conflicts by status" value={conflictStatus} onChange={event => setConflictStatus(event.target.value)}>
+                    <option value="">Semua status</option>
+                    <option value="OPEN">OPEN</option>
+                    <option value="RESOLVED">RESOLVED</option>
+                    <option value="DISMISSED">DISMISSED</option>
+                  </select>
+                </div>
+                <div className="select-wrap">
+                  <Filter size={14}/>
+                  <select aria-label="Filter conflicts by type" value={conflictType} onChange={event => setConflictType(event.target.value)}>
+                    <option value="">Semua jenis</option>
+                    <option value="PHONE_FORMAT_VARIATION">PHONE_FORMAT_VARIATION</option>
+                    <option value="EMAIL_ALIAS_VARIATION">EMAIL_ALIAS_VARIATION</option>
+                  </select>
+                </div>
+              </>
+            )}
+            <div className="select-wrap">
+              <Filter size={14}/>
+              <select aria-label="Pilih run untuk remap" value={remapRunId} onChange={event => setRemapRunId(event.target.value)}>
+                <option value="">Semua run</option>
+                {runs.map(r => <option key={r.id} value={r.id}>{r.id}</option>)}
+              </select>
             </div>
-          )}
+            <button
+              className="button positive"
+              onClick={() => remapEntityMap(remapRunId)}
+              disabled={remapRunning}
+            >
+              {remapRunning ? 'Membangun...' : 'Remap Entity Map'}
+            </button>
+            {remapError ? <span className="field-error">{remapError}</span> : null}
+          </div>
           {entityTab === 'clusters' ? (
             <div className="pair-list">
               {pagedEntities.map(ent => (
@@ -3084,9 +3220,10 @@ const loadLive = async () => {
                 </button>
               ))}
               {clusterEntities.length > entityPageSize && (
-                <div className="activity-page-nav">
+                <div className="activity-page-nav entity-page-nav">
                   <button
                     type="button"
+                    className="icon-button"
                     aria-label="Entitas sebelumnya"
                     disabled={entityPage === 1}
                     onClick={() => setEntityPage((p) => Math.max(1, p - 1))}
@@ -3096,6 +3233,7 @@ const loadLive = async () => {
                   <small>{entityPage}/{Math.max(1, Math.ceil(clusterEntities.length / entityPageSize))}</small>
                   <button
                     type="button"
+                    className="icon-button"
                     aria-label="Entitas berikutnya"
                     disabled={entityPage >= Math.max(1, Math.ceil(clusterEntities.length / entityPageSize))}
                     onClick={() => setEntityPage((p) => Math.min(Math.max(1, Math.ceil(clusterEntities.length / entityPageSize)), p + 1))}
@@ -3384,56 +3522,112 @@ const loadLive = async () => {
       </div>}
       {thresholdEditing && (
         <div className="threshold-editing">
-          <div style={{marginBottom: '12px'}}>
-            <label style={{marginRight: '12px'}}>Match Threshold</label>
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              max="1"
-              value={thresholdMatch}
-              onChange={(e) => setThresholdMatch(parseFloat(e.target.value))}
-              disabled={thresholdSaving}
-              style={{width: '100px'}}
-            />
-            <span>{thresholdMatch.toFixed(2)}</span>
+          <div className="threshold-editing-head">
+            <div>
+              <b>Atur threshold</b>
+              <p>Match untuk pasangan yang langsung dianggap sama. Review untuk pasangan yang perlu dicek manual.</p>
+            </div>
           </div>
-          <div style={{marginBottom: '12px'}}>
-            <label style={{marginRight: '12px'}}>Review Threshold</label>
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              max="1"
-              value={thresholdReview}
-              onChange={(e) => setThresholdReview(parseFloat(e.target.value))}
-              disabled={thresholdSaving}
-              style={{width: '100px'}}
-            />
-            <span>{thresholdReview.toFixed(2)}</span>
+          <div className="threshold-grid">
+            <label className="threshold-field">
+              <div className="threshold-label-row">
+                <span>Match threshold</span>
+                <strong>{Number(thresholdMatch).toFixed(2)}</strong>
+              </div>
+              <div className="threshold-input-row">
+                <input
+                  type="range"
+                  step="0.01"
+                  min="0"
+                  max="1"
+                  value={thresholdMatch}
+                  onChange={(e) => setThresholdMatch(parseFloat(e.target.value))}
+                  disabled={thresholdSaving}
+                />
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  max="1"
+                  value={thresholdMatch}
+                  onChange={(e) => setThresholdMatch(parseFloat(e.target.value))}
+                  disabled={thresholdSaving}
+                />
+              </div>
+            </label>
+            <label className="threshold-field">
+              <div className="threshold-label-row">
+                <span>Review threshold</span>
+                <strong>{Number(thresholdReview).toFixed(2)}</strong>
+              </div>
+              <div className="threshold-input-row">
+                <input
+                  type="range"
+                  step="0.01"
+                  min="0"
+                  max="1"
+                  value={thresholdReview}
+                  onChange={(e) => setThresholdReview(parseFloat(e.target.value))}
+                  disabled={thresholdSaving}
+                />
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  max="1"
+                  value={thresholdReview}
+                  onChange={(e) => setThresholdReview(parseFloat(e.target.value))}
+                  disabled={thresholdSaving}
+                />
+              </div>
+            </label>
           </div>
-          <button
-            onClick={async () => {
-              setThresholdSaving(true)
-              try {
-                setModelInfo(prev => ({
-                  ...(prev || {}),
-                  threshold_match: thresholdMatch,
-                  threshold_review: thresholdReview,
-                }))
+          <div className="threshold-actions">
+            <button
+              className="button secondary"
+              onClick={() => {
+                setThresholdMatch(modelInfo?.threshold_match ?? 0.84)
+                setThresholdReview(modelInfo?.threshold_review ?? 0.35)
                 setThresholdEditing(false)
-                flash('Threshold disimpan (lokal).')
-              } catch (e) {
-                flash(`Simpan threshold gagal: ${e.message || e}`)
-              } finally {
-                setThresholdSaving(false)
-              }
-            }}
-            disabled={thresholdSaving}
-            style={{marginTop: '8px'}}
-          >
-            {thresholdSaving ? 'Menyimpan…' : 'Simpan'}
-          </button>
+              }}
+              disabled={thresholdSaving}
+            >
+              Batal
+            </button>
+            <button
+              className="button primary"
+              onClick={async () => {
+                setThresholdSaving(true)
+                try {
+                  const match = Number(thresholdMatch)
+                  const review = Number(thresholdReview)
+                  if (!Number.isFinite(match) || !Number.isFinite(review)) {
+                    throw new Error('Threshold harus angka')
+                  }
+                  if (review > match) {
+                    throw new Error('Review threshold tidak boleh lebih besar dari match threshold')
+                  }
+                  const saved = await dedupApi.saveThresholds(match, review)
+                  const info = await dedupApi.getModelInfo().catch(() => null)
+                  if (info) setModelInfo(info)
+                  else setModelInfo(prev => ({
+                    ...(prev || {}),
+                    threshold_match: saved?.threshold_match ?? match,
+                    threshold_review: saved?.threshold_review ?? review,
+                  }))
+                  setThresholdEditing(false)
+                  flash('Threshold disimpan.')
+                } catch (e) {
+                  flash(`Simpan threshold gagal: ${e.message || e}`)
+                } finally {
+                  setThresholdSaving(false)
+                }
+              }}
+              disabled={thresholdSaving}
+            >
+              {thresholdSaving ? 'Menyimpan…' : 'Simpan'}
+            </button>
+          </div>
         </div>
       )}
       {!activeVersion && <div className="info-banner amber-banner"><CircleAlert size={17}/><div><b>No active model</b><p>Run a full pipeline first to create a model version before rolling back or retraining.</p></div></div>}
@@ -4489,7 +4683,9 @@ const loadLive = async () => {
           </div>
         </div>
       )}
-      {mappingOpen && mappingPreview && (
+      {mappingOpen && mappingPreview && (() => {
+        const schemaPreview = computeLocalSchemaReport(mappingPreview.columns, mappingPreview.mapping)
+        return (
         <div
           className="modal-overlay"
           onMouseDown={(event) => {
@@ -4499,22 +4695,34 @@ const loadLive = async () => {
           <div className="modal-card wide-modal">
             <div className="modal-header">
               <div>
-                <span className="section-kicker">COLUMN MAPPING</span>
-                <h2>Map source columns</h2>
+                <span className="section-kicker">PEMETAAN KOLOM</span>
+                <h2>Cocokkan kolom</h2>
               </div>
               <button
                 className="icon-button"
                 onClick={() => setMappingOpen(false)}
-                aria-label="Close column mapping"
+                aria-label="Tutup pemetaan kolom"
               >
                 <X size={17} />
               </button>
             </div>
             <p className="modal-copy">
-              {mappingPreview.file.name} · {mappingPreview.rows} rows · map
-              source fields to the fields the model expects. Leave a field
-              unchanged to keep its original name.
+              {mappingPreview.file.name} - {mappingPreview.rows} baris. Pasangkan kolom file ke kolom yang dipakai sistem.
+              Contoh: rcd_id dipetakan ke record_id.
             </p>
+            <div style={{ marginBottom: 12 }}>
+              <StatusPill value={schemaPreview.status_label} />
+            </div>
+            <div className="detail-card" style={{ marginBottom: 12 }}>
+              <b>Catatan pemeriksaan</b>
+              {schemaPreview.issues.length ? (
+                <ul className="plain-list">
+                  {schemaPreview.issues.map((issue, idx) => (
+                    <li key={idx}>{issue.message} {issue.hint ? <span className="muted">({issue.hint})</span> : null}</li>
+                  ))}
+                </ul>
+              ) : <p className="muted">Bentuk data sudah aman.</p>}
+            </div>
             <div className="mapping-table">
               {mappingPreview.columns.map((column) => (
                 <div className="mapping-row" key={column}>
@@ -4532,7 +4740,7 @@ const loadLive = async () => {
                       })
                     }
                   >
-                    <option value="">Keep as-is</option>
+                    <option value="">Biarkan apa adanya</option>
                     {mappingPreview.targets.map((target) => (
                       <option key={target} value={target}>{target}</option>
                     ))}
@@ -4541,14 +4749,63 @@ const loadLive = async () => {
               ))}
             </div>
             <div className="modal-actions">
-              <Button onClick={() => setMappingOpen(false)}>Cancel</Button>
-              <Button variant="primary" disabled={mappingBusy} onClick={confirmMapping}>
-                {mappingBusy ? 'Uploading…' : 'Upload dataset'}
+              <Button onClick={() => setMappingOpen(false)}>Batal</Button>
+              <Button variant="primary" disabled={mappingBusy || !schemaPreview.can_process} onClick={confirmMapping}>
+                {mappingBusy ? 'Mengunggah...' : 'Upload dataset'}
               </Button>
             </div>
           </div>
         </div>
-      )}
+        )
+      })()}
+
+      {datasetRemapOpen && datasetDetail?.dataset && (() => {
+        const sourceColumns = datasetDetail.dataset.source_columns || []
+        const targets = mappingPreview?.targets || ['record_id','first_name','last_name','email','phone','dob','city','state','country','address']
+        const schemaPreview = computeLocalSchemaReport(sourceColumns, datasetRemapMapping)
+        return (
+          <div className="modal-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) setDatasetRemapOpen(false); }}>
+            <div className="modal-card wide-modal">
+              <div className="modal-header">
+                <div>
+                  <span className="section-kicker">PEMETAAN ULANG KOLOM</span>
+                  <h2>Perbaiki pemetaan kolom</h2>
+                </div>
+                <button className="icon-button" onClick={() => setDatasetRemapOpen(false)} aria-label="Tutup pemetaan ulang">
+                  <X size={17} />
+                </button>
+              </div>
+              <p className="modal-copy">
+                {datasetDetail.dataset.name}. Ubah pasangan kolom lalu simpan. File tidak perlu diupload ulang.
+              </p>
+              <div style={{ marginBottom: 12 }}><StatusPill value={schemaPreview.status_label} /></div>
+              <div className="mapping-table">
+                {sourceColumns.map((column) => (
+                  <div className="mapping-row" key={column}>
+                    <span className="mapping-source">{column}</span>
+                    <ArrowRight size={14} />
+                    <select aria-label={`Target remap ${column}`} value={datasetRemapMapping[column] || ''} onChange={(event) => setDatasetRemapMapping(current => {
+                      const next = { ...current }
+                      if (event.target.value) next[column] = event.target.value
+                      else delete next[column]
+                      return next
+                    })}>
+                      <option value="">Biarkan apa adanya</option>
+                      {targets.map(target => <option key={target} value={target}>{target}</option>)}
+                    </select>
+                  </div>
+                ))}
+              </div>
+              <div className="modal-actions">
+                <Button onClick={() => setDatasetRemapOpen(false)}>Batal</Button>
+                <Button variant="primary" disabled={datasetRemapBusy || !schemaPreview.can_process} onClick={submitDatasetRemap}>
+                  {datasetRemapBusy ? 'Menyimpan...' : 'Simpan pemetaan ulang'}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
     </div>
   );
 }
