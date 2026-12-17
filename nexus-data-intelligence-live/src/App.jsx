@@ -111,7 +111,7 @@ function Card({ children, className = '', padding = '' }) {
   return <section className={cx('card', padding, className)}>{children}</section>
 }
 
-function PageHeader({ title, subtitle, eyebrow = 'DATA INTELLIGENCE', actions
+function PageHeader({ title, subtitle, eyebrow = 'HYPERDATA', actions
 }) {
   return (
     <div className="page-header">
@@ -1739,9 +1739,6 @@ const loadLive = async () => {
           }
         />
         <div className="welcome-strip">
-          <div className="welcome-symbol">
-            <Server size={20} />
-          </div>
           <div>
             <b>
               {liveState === "live"
@@ -3826,6 +3823,9 @@ const loadLive = async () => {
               <div><span>Access mode</span><b>Read-only</b></div>
             </div>
           </Card>
+        </div>
+      </div>
+      <div className="db-schema-grid">
           <Card className="schema-card">
             <div className="card-header">
               <div><h3>Schema browser</h3><p>Tables returned by the read-only FastAPI database endpoint.</p></div>
@@ -3853,7 +3853,6 @@ const loadLive = async () => {
                 <div className="schema-group" key={table}>
                   <div><Table2 size={14} /><b>{table}</b><small>Table</small></div>
                   <div className="schema-group-action">
-                    <span>Read-only</span>
                     <button
                       type="button"
                       className="schema-preview-button"
@@ -3937,7 +3936,6 @@ const loadLive = async () => {
                       <small>{datasetInfo ? `${datasetInfo.rows.toLocaleString()} rows` : 'Table'}</small>
                     </div>
                     <div className="schema-group-action">
-                      <span>Read-only</span>
                       <button
                         type="button"
                         className="schema-preview-button"
@@ -4037,14 +4035,6 @@ const loadLive = async () => {
               )}
             </div>
           </Card>
-        </div>
-        <div className="db-side">
-          <Card className="security-card">
-            <span className="security-symbol"><ShieldCheck size={19} /></span>
-            <h3>Connection security</h3>
-            <p>Production credentials remain server-side. Source tables are read-only; eligible tables can be copied into the workspace as datasets.</p>
-          </Card>
-        </div>
       </div>
     </>
   )
