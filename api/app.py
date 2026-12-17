@@ -1,4 +1,3 @@
-"""FastAPI application"""
 import json
 import ipaddress
 import logging
@@ -15,7 +14,8 @@ import pandas as pd
 import numpy as np
 from fastapi import Body, FastAPI, HTTPException, Query, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles, StreamingResponse
 import tempfile
 import io
 import hmac
@@ -156,16 +156,18 @@ async def require_supabase_authentication(request, call_next):
         )
     return await call_next(request)
 
-# CORS — batasi ke origin UI yang dikenal (bukan wildcard)
 ALLOWED_ORIGINS = [
     o.strip() for o in os.environ.get(
         "CORS_ALLOWED_ORIGINS",
         "http://localhost:5174,http://127.0.0.1:5174,http://localhost:8501,http://localhost:8050,http://127.0.0.1:8501,http://127.0.0.1:8050",
     ).split(",") if o.strip()
 ]
+
+ALLOW_ORIGIN_REGEX = os.environ.get("CORS_ALLOW_ORIGIN_REGEX", "").strip() or None
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=ALLOW_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["*"],
@@ -175,7 +177,6 @@ PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.parquet"
 EVALUATION_PREDICTIONS_PATH = PROJECT_ROOT / "outputs" / "splink_predictions.csv"
 GOLD_LABELS_PATH = PROJECT_ROOT / "data" / "labels" / "nexus_gold_labels.csv"
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()
-# Default supabase: aplikasi tidak bergantung file lokal. Set "parquet" untuk mode lokal.
 PREDICTIONS_FULL_SOURCE = os.environ.get("PREDICTIONS_FULL_SOURCE", "supabase").strip().lower()
 PREDICTIONS_CACHE_KEY = "nexus:predictions:latest"
 PREDICTIONS_CACHE_TTL = int(os.environ.get("PREDICTIONS_CACHE_TTL", "300"))
@@ -231,7 +232,6 @@ DEFAULT_WORKSPACE_SETTINGS = {
 }
 WORKSPACE_SETTINGS_FIELDS = set(DEFAULT_WORKSPACE_SETTINGS)
 
-# Load predictions and customer records once
 _predictions_df = None
 _customers_df = None
 _predictions_mtime = None
@@ -277,7 +277,6 @@ REVIEW_AUDIT_COLUMNS = (
 
 
 def _ensure_pair_in_dedup_outputs(conn, record_id_l, record_id_r):
-    """Pastikan pasangan ada di public.dedup_outputs, sisipkan jika belum ada."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -477,7 +476,7 @@ def _gold_pair_key(record_id_l, record_id_r):
 
 
 def _write_gold_label_local(record):
-    """Simpan mirror lokal agar evaluasi tetap jalan saat Supabase tidak tersedia."""
+    
     import csv
     GOLD_LABELS_PATH.parent.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -500,10 +499,6 @@ def _write_gold_label_local(record):
 
 
 def save_gold_label_to_supabase(record):
-    """
-    Upsert gold label (MATCH/NON_MATCH) ke Supabase + mirror lokal.
-    Tidak melempar error bila Supabase gagal; label tetap tersimpan lokal.
-    """
     record = dict(record)
     record["record_id_l"] = str(record["record_id_l"]).strip()
     record["record_id_r"] = str(record["record_id_r"]).strip()
@@ -559,7 +554,7 @@ def save_gold_label_to_supabase(record):
 
 
 def load_dashboard_gold_labels():
-    """Gold label manusia dari dashboard. Supabase dulu, fallback ke mirror lokal."""
+    
     rows = []
     try:
         rows = query_review_audit(
@@ -587,7 +582,6 @@ def load_dashboard_gold_labels():
         frame["used_for_training"].astype(str).str.lower().isin({"true", "1", "yes"})
         if "used_for_training" in frame.columns else False
     )
-    # Evaluasi memakai label 'match'/'no_match'
     frame["label"] = frame["label"].str.upper().map(
         {"MATCH": "match", "NON_MATCH": "no_match"}
     ).fillna(frame["label"].str.lower())
@@ -598,7 +592,7 @@ def load_dashboard_gold_labels():
 
 
 def get_reviewed_pair_keys():
-    """Pasangan yang sudah diputuskan MATCH/NON_MATCH (untuk menyaring antrean)."""
+    
     cached = _REVIEWED_KEYS_CACHE.get("keys")
     if cached is not None:
         return cached
@@ -719,8 +713,6 @@ def _duration_seconds(value) -> float | None:
 
 
 def _verified_predictions_meta(job):
-    """Meta parquet hanya dipakai jika job_id-nya sama dengan run ini."""
-    import json
     meta_path = PREDICTIONS_PATH.with_suffix(PREDICTIONS_PATH.suffix + ".meta.json")
     if not meta_path.exists():
         return None
@@ -736,10 +728,6 @@ def _verified_predictions_meta(job):
 
 
 def enrich_job_for_api(job):
-    """
-    Tambahkan field turunan untuk response API saja.
-    Tidak pernah menulis balik ke registry, karena registry adalah sumber kebenaran.
-    """
     result = dict(job)
     result.setdefault("id", "")
     result.setdefault("dataset_name", job.get("run_name") or job.get("dataset_id") or "Dataset tidak dikenal")
@@ -1115,7 +1103,6 @@ def build_dataset_schema_report(frame, mapping=None, source_columns=None):
         })
 
     unknown_columns = [c for c in mapped_columns if c not in set(DATASET_IMPORTANT_COLUMNS) | set(DATASET_HELPFUL_COLUMNS) | {"source_id"}]
-    # kolom asli yang tidak dipetakan ke target dikenal tetap boleh ada
     if unknown_columns:
         issues.append({
             "level": "yellow",
@@ -1253,7 +1240,6 @@ def prepare_upload_frame(frame, mapping=None):
 
 
 def entity_rows_from_predictions(predictions: pd.DataFrame, run_id: str):
-    """Kelompokkan pasangan MATCH menjadi entitas untuk satu run."""
     required = {"record_id_l", "record_id_r", "decision"}
     if not required.issubset(predictions.columns):
         raise ValueError("Prediction is missing required entity columns")
@@ -1322,7 +1308,6 @@ def sync_entity_map_to_supabase(predictions: pd.DataFrame, run_id: str):
 
 
 def build_entity_map_from_run(run_id: str):
-    """Bangun ulang entity dari prediksi run yang sudah tersimpan."""
     from api.db import get_supabase_connection
 
     with get_supabase_connection() as conn:
@@ -1356,10 +1341,6 @@ def _get_redis_client():
 
 
 def _get_default_run_id() -> str | None:
-    """
-    Run aktif = run job terbaru yang selesai.
-    Fallback: prediksi terbaru di Supabase.
-    """
     try:
         job = _latest_completed_job()
         run_id = _job_run_id(job)
@@ -1399,7 +1380,6 @@ _REVIEWED_KEYS_CACHE = {"mtime_ns": None, "keys": None}
 
 
 def invalidate_predictions_cache():
-    """Hapus cache Redis + cache proses setelah prediksi berubah."""
     global _predictions_df, _predictions_mtime, _predictions_source, _predictions_db_failed_at
     _predictions_df = None
     _predictions_mtime = None
@@ -2573,19 +2553,25 @@ def supabase_datasets(request: Request):
                     """
                 )
                 user_tables = [row[0] for row in cursor.fetchall()]
+                if not user_tables:
+                    return JSONResponse({"datasets": [], "total": 0})
+
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT relname, n_live_tup
+                        FROM pg_stat_user_tables
+                        WHERE schemaname = 'public' AND relname = ANY(%s)
+                        """,
+                        (user_tables,),
+                    )
+                    row_counts = {r[0]: int(r[1] or 0) for r in cursor.fetchall()}
 
                 for table in user_tables:
-                    cursor.execute(
-                        sql.SQL("SELECT COUNT(*) FROM {}.{}").format(
-                            sql.Identifier("public"),
-                            sql.Identifier(table),
-                        )
-                    )
-
                     datasets.append({
                         "name": table,
                         "source": "Supabase",
-                        "rows": cursor.fetchone()[0],
+                        "rows": row_counts.get(table, 0),
                         "status": "Available",
                     })
 
@@ -4493,7 +4479,7 @@ def _load_last_run_predictions():
 
 @app.get("/api/stats")
 def stats():
-    # Overview selalu memakai hasil run pipeline terakhir.
+    
     job = _latest_completed_job()
     last_pairs = (job.get("pairs_scored", 0) or 0) if job else _LAST_JOB_PAIRS
     last_records = (job.get("records_count", 0) or 0) if job else _LAST_JOB_RECORDS
@@ -4514,8 +4500,9 @@ def stats():
             "run_id": (job or {}).get("run_id"),
         })
 
+    decisions = df["decision"].value_counts()
     review_df = df[df["decision"] == "REVIEW"]
-    review_total = int(len(review_df))
+    review_total = int(decisions.get("REVIEW", 0))
     review_count = review_total
     review_already_decided = 0
     try:
@@ -4532,10 +4519,10 @@ def stats():
     avg_probability = df["match_probability"].mean()
     return JSONResponse({
         "total_pairs": len(df),
-        "matches": int(len(df[df["decision"] == "MATCH"])),
+        "matches": int(decisions.get("MATCH", 0)),
         "review": review_count,
         "review_already_decided": review_already_decided,
-        "non_matches": int(len(df[df["decision"] == "NON_MATCH"])),
+        "non_matches": int(decisions.get("NON_MATCH", 0)),
         "avg_probability": float(avg_probability) if pd.notna(avg_probability) else 0.0,
         "timestamp": pd.Timestamp.now("UTC").isoformat(),
         "last_run_pairs_scored": last_pairs,
@@ -5650,6 +5637,30 @@ async def save_model_thresholds(request: Request):
     return JSONResponse({"status": "saved", "threshold_match": float(threshold_match), "threshold_review": float(threshold_review)})
 
 
+DASHBOARD_DIST = PROJECT_ROOT / "nexus-data-intelligence-live" / "dist"
+if DASHBOARD_DIST.exists():
+    assets_dir = DASHBOARD_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="dashboard-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_dashboard(full_path: str):
+        if (
+            full_path == "api" or full_path.startswith("api/")
+            or full_path == "health" or full_path.startswith("health/")
+            or full_path in {"docs", "redoc", "openapi.json"}
+        ):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (DASHBOARD_DIST / full_path).resolve()
+        dist_root = DASHBOARD_DIST.resolve()
+        if full_path and candidate.is_file() and dist_root in candidate.parents:
+            return FileResponse(candidate)
+        index = DASHBOARD_DIST / "index.html"
+        if index.exists():
+            return FileResponse(index)
+        raise HTTPException(status_code=404, detail="Dashboard build not found")
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)
