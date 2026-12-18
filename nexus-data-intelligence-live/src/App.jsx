@@ -159,6 +159,7 @@ function ActivityTrendChart({ points = [], interval }) {
 
   const [activeIndex, setActiveIndex] = useState(Math.max(points.length - 1, 0));
   const [lockedIndex, setLockedIndex] = useState(null);
+  const [isHovering, setIsHovering] = useState(false);
 
   if (!points.length) return null;
 
@@ -168,7 +169,6 @@ function ActivityTrendChart({ points = [], interval }) {
 
   const maxValue = Math.max(...values, 1);
 
-  // Rounded Y-axis scale
   const scaleStep = Math.pow(
     10,
     Math.floor(Math.log10(maxValue))
@@ -211,7 +211,6 @@ function ActivityTrendChart({ points = [], interval }) {
     setActiveIndex(nearest);
   };
 
-  // Smooth cubic Bézier line
   const linePath = coords.reduce((path, point, index) => {
     if (index === 0) {
       return `M ${point.x} ${point.y}`;
@@ -228,7 +227,6 @@ function ActivityTrendChart({ points = [], interval }) {
     );
   }, "");
 
-  // Gradient area
   const areaPath =
     `${linePath} ` +
     `L ${coords[coords.length - 1].x} ${bottom} ` +
@@ -277,18 +275,21 @@ function ActivityTrendChart({ points = [], interval }) {
   return (
     <div className="trend-chart">
       <div className="chart-y-labels">
-        {yLabels.map((value, index) => (
-          <span key={index}>
-            {Math.round(value).toLocaleString()}
-          </span>
-        ))}
+        {yLabels.map((value, index) => {
+          const y = bottom - (value / chartMax) * (bottom - top);
+          return (
+            <span key={index} style={{ top: `${(y / height) * 100}%` }}>
+              {Math.round(value).toLocaleString()}
+            </span>
+          );
+        })}
       </div>
 
-      <div className="trend-main">
+      <div className="trend-plot-wrap">
         <div
           className="trend-plot"
-          onMouseMove={(event) => { if (lockedIndex === null) pickNearest(event.clientX, event.currentTarget.getBoundingClientRect()); }}
-          onMouseLeave={() => { if (lockedIndex !== null) setActiveIndex(lockedIndex); }}
+          onMouseMove={(event) => { setIsHovering(true); if (lockedIndex === null) pickNearest(event.clientX, event.currentTarget.getBoundingClientRect()); }}
+          onMouseLeave={() => { setIsHovering(false); if (lockedIndex !== null) setActiveIndex(lockedIndex); else setActiveIndex(Math.max(points.length - 1, 0)); }}
         >
 
           <svg
@@ -345,7 +346,7 @@ function ActivityTrendChart({ points = [], interval }) {
               y2={bottom}
               stroke="var(--chart-average)"
               strokeDasharray="4 5"
-              strokeOpacity="0.7"
+              strokeOpacity={lockedIndex !== null ? 0.75 : (isHovering ? 0.35 : 0.15)}
             />
 
             {/* Area */}
@@ -390,20 +391,15 @@ function ActivityTrendChart({ points = [], interval }) {
             <span>{activePoint.runs || 0} runs · {activePoint.reviews || 0} reviews</span>
           </div>
         </div>
+      </div>
 
+      <div aria-hidden="true" />
+      <div className="trend-main">
         {/* X-axis */}
         <div className="chart-x-labels">
           <span>{shortLabel(coords[0])}</span>
-
-          <span>
-            {shortLabel(
-              coords[Math.floor(coords.length / 2)]
-            )}
-          </span>
-
-          <span>
-            {shortLabel(coords[coords.length - 1])}
-          </span>
+          <span>{shortLabel(coords[Math.floor(coords.length / 2)])}</span>
+          <span>{shortLabel(coords[coords.length - 1])}</span>
         </div>
 
         {/* Selected data details */}
@@ -552,6 +548,9 @@ const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
   const [jobElapsed, setJobElapsed] = useState(0)
   const [lastJob, setLastJob] = useState(null)
   const [showSourceModal, setShowSourceModal] = useState(false)
+  const [confirmDialog, setConfirmDialog] = useState(null)
+  const askConfirm = ({ title, message, confirmLabel = 'Lanjutkan', tone = 'primary' }) =>
+    new Promise((resolve) => setConfirmDialog({ title, message, confirmLabel, tone, resolve }))
   const [selectedColumns, setSelectedColumns] = useState([])
   const availableComparisonColumns = [
     'first_name_std', 'last_name_std',
@@ -1440,7 +1439,12 @@ const loadLive = async () => {
     if (!selectedBackendDatasetId) return flash('Upload and select a validated backend dataset first.')
     if (!jobEngine) return flash('Choose a processing engine first.')
     if (jobRunning) return
-    if (!window.confirm("Submit a processing request for the selected dataset?")) return
+    const confirmed = await askConfirm({
+      title: 'Jalankan pipeline?',
+      message: 'Dataset terpilih akan diproses sekarang.',
+      confirmLabel: 'Jalankan',
+    })
+    if (!confirmed) return
     setJobRunning(true)
     setJobElapsed(0)
     setLastJob(null)
@@ -1490,7 +1494,12 @@ const loadLive = async () => {
       flash('This pair has an invalid identifier and cannot be reviewed.')
       return
     }
-    if (!window.confirm(`Save ${decision} for ${selectedReview.id}?`)) return
+    const confirmed = await askConfirm({
+      title: 'Simpan keputusan?',
+      message: `Simpan keputusan ${decision} untuk pasangan ${selectedReview.id}?`,
+      confirmLabel: 'Simpan',
+    })
+    if (!confirmed) return
     const selectedId = selectedReview.id
     setReviewDecisionSaving(true)
     try {
@@ -1548,7 +1557,12 @@ const loadLive = async () => {
       flash('Enter a reason for MATCH or NON_MATCH decisions.')
       return
     }
-    if (!window.confirm(`Apply ${bulkReviewDecision} to ${pairIds.length} selected pairs?`)) return
+    const confirmed = await askConfirm({
+      title: 'Terapkan keputusan massal?',
+      message: `Terapkan ${bulkReviewDecision} ke ${pairIds.length} pasangan terpilih?`,
+      confirmLabel: 'Terapkan',
+    })
+    if (!confirmed) return
     setBulkReviewSaving(true)
     try {
       const response = await dedupApi.submitBulkReview(
@@ -1771,6 +1785,7 @@ const loadLive = async () => {
             caption="hasil run pipeline terakhir"
             icon={Layers3}
             tone="blue"
+            hero
           />
           <MetricCard
             label="Matches"
@@ -1788,6 +1803,7 @@ const loadLive = async () => {
             icon={ListChecks}
             tone="amber"
             trend="down"
+            hero
           />
           <MetricCard
             label="Non-matches"
@@ -1963,7 +1979,7 @@ const loadLive = async () => {
               )}
             </div>
           </Card>
-          <Card className="activity-card">
+          <div className="flat-panel activity-card">
             <div className="card-header">
               <div>
                 <h3>Workspace activity</h3>
@@ -2018,7 +2034,7 @@ const loadLive = async () => {
                 </div>
               )}
             </div>
-          </Card>
+          </div>
         </div>
         <div className="ml-engineering-grid">
           <Card className="ml-health-card">
@@ -2045,7 +2061,6 @@ const loadLive = async () => {
                 <h3>Data engineering health</h3>
                 <p>Pipeline and data-quality signals from the latest run</p>
               </div>
-              <StatusPill value={pipelineHealth?.status || "Not available"} />
             </div>
             <div className="de-kpi-grid">
               <div><span>Records in</span><b>{pipelineHealth?.row_counts?.records_in?.toLocaleString?.() || "—"}</b></div>
@@ -2085,7 +2100,7 @@ const loadLive = async () => {
           </Card>
         </div>
         <div className="bottom-grid">
-          <Card className="quick-card">
+          <div className="flat-panel quick-card">
             <div className="card-header">
               <div>
                 <h3>Quick actions</h3>
@@ -2118,7 +2133,7 @@ const loadLive = async () => {
                 <ArrowRight size={16} />
               </button>
             </div>
-          </Card>
+          </div>
           <Card className="engine-card">
             <div className="engine-head">
               <span className="engine-icon">
@@ -2544,16 +2559,18 @@ const loadLive = async () => {
         </div>
         {datasetDetailLoading ? <p className="muted">Memuat detail dataset...</p> : null}
         {!datasetDetailLoading && !datasetDetail ? (
-          <p className="muted">Pilih dataset dari tabel untuk melihat hasil pemeriksaan.</p>
+          <p className="muted">Pilih dataset dari tabel untuk melihat hasil pemeriksaan dan kesiapan data.</p>
         ) : null}
         {datasetDetail?.dataset ? (
           <div className="detail-grid">
             <div className="detail-card">
-              <b>{datasetDetail.dataset.name}</b>
-              <p>ID: {datasetDetail.dataset.id}</p>
-              <p>Baris: {datasetDetail.dataset.rows}</p>
-              <p>Kolom: {datasetDetail.dataset.columns}</p>
-              <p>Status schema: {datasetDetail.schema_report?.status_label || '-'}</p>
+              <div>
+                <b>{datasetDetail.dataset.name}</b>
+                <p>ID: {datasetDetail.dataset.id}</p>
+                <p>Baris: {datasetDetail.dataset.rows}</p>
+                <p>Kolom: {datasetDetail.dataset.columns}</p>
+                <p>Status schema: {datasetDetail.schema_report?.status_label || '-'}</p>
+              </div>
             </div>
             <div className="detail-card">
               <b>Pemetaan kolom saat ini</b>
@@ -2563,19 +2580,22 @@ const loadLive = async () => {
                     <li key={from}>{from} {'->'} {to}</li>
                   ))}
                 </ul>
-              ) : <p className="muted">Belum ada pemetaan kolom tersimpan.</p>}
+              ) : <p className="muted">Belum ada pemetaan kolom tersimpan. Tambahkan pemetaan untuk meningkatkan kualitas pencocokan.</p>}
             </div>
             <div className="detail-card">
               <b>Hasil pemeriksaan</b>
               {(datasetDetail.schema_report?.issues || []).length ? (
-                <ul className="plain-list">
+                <div className="inspection-list">
                   {(datasetDetail.schema_report.issues || []).map((issue, idx) => (
-                    <li key={idx}>
-                      <StatusPill value={issue.level === 'red' ? 'Belum bisa dipakai' : issue.level === 'yellow' ? 'Perlu dicek' : 'Aman'} /> {issue.message}
-                      {issue.hint ? <div className="muted">{issue.hint}</div> : null}
-                    </li>
+                    <div className="inspection-item" key={idx}>
+                      <div className="inspection-indicator" style={{background: issue.level === 'red' ? '#e53e3e' : issue.level === 'yellow' ? '#d69e2e' : '#48bb78'}}></div>
+                      <div className="inspection-text">
+                        <span className="message">{issue.message}</span>
+                        {issue.hint ? <span className="hint">{issue.hint}</span> : null}
+                      </div>
+                    </div>
                   ))}
-                </ul>
+                </div>
               ) : <p className="muted">Tidak ada masalah.</p>}
             </div>
           </div>
@@ -2778,8 +2798,8 @@ const loadLive = async () => {
                 <div>
                   <b>Engine Ready</b>
                   <p>
-                    Selected dataset (uploaded file or Supabase ingestion) will
-                    be standardized and linked using Splink with DuckDB engine.
+                    Selected dataset will
+                    be standardized and linked using Model
                   </p>
                 </div>
               </div>
@@ -2856,10 +2876,11 @@ const loadLive = async () => {
                 variant="primary"
                 className="run-button"
                 icon={jobRunning ? RefreshCw : Play}
-                disabled={jobRunning || !selectedBackendDatasetId}
+                disabled={jobRunning}
                 onClick={runPipeline}
+                title={!selectedBackendDatasetId ? "Pilih dataset dulu" : "Jalankan pipeline"}
               >
-                {jobRunning ? "Running Splink engine…" : "Run pipeline"}
+                {jobRunning ? "Running Splink engine..." : "Run pipeline"}
               </Button>
               <Button
                 className="run-button"
@@ -3084,13 +3105,22 @@ const loadLive = async () => {
                 {['record_a', 'divider', 'record_b'].map(key => {
                   if (key === 'divider') return <div className="compare-divider" key={key}><span>VS</span></div>
                   const record = pairDetail[key] || {}
+                  const other = pairDetail[key === 'record_a' ? 'record_b' : 'record_a'] || {}
+                  const norm = v => (v || '').trim().toLowerCase()
+                  const fields = [
+                    { label: 'Full name', value: [record.first_name, record.last_name].filter(Boolean).join(' '), other: [other.first_name, other.last_name].filter(Boolean).join(' ') },
+                    { label: 'Email', value: record.email, other: other.email },
+                    { label: 'Phone', value: record.phone_number, other: other.phone_number },
+                    { label: 'Date of birth', value: record.dob, other: other.dob },
+                    { label: 'Full address', value: [record.address, record.city, record.state, record.country].filter(Boolean).join(', '), other: [other.address, other.city, other.state, other.country].filter(Boolean).join(', ') },
+                  ]
                   return <div className="record-card" key={key}>
                     <span className="record-label">RECORD {key === 'record_a' ? 'A' : 'B'}</span><h4>{record.record_id || '—'}</h4>
-                    <div><small>Full name</small><b>{[record.first_name, record.last_name].filter(Boolean).join(' ') || '—'}</b></div>
-                    <div><small>Email</small><b>{record.email || '—'}</b></div>
-                    <div><small>Phone</small><b>{record.phone_number || '—'}</b></div>
-                    <div><small>Date of birth</small><b>{record.dob || '—'}</b></div>
-                    <div><small>Full address</small><b>{[record.address, record.city, record.state, record.country].filter(Boolean).join(', ') || '—'}</b></div>
+                    {fields.map(f => {
+                      const same = norm(f.value) && norm(f.value) === norm(f.other)
+                      const diff = norm(f.value) && norm(f.other) && !same
+                      return <div key={f.label}><small>{f.label}</small><b className={same ? 'field-match' : diff ? 'field-diff' : ''}>{f.value || '—'}{same && <span className="field-flag">cocok</span>}{diff && <span className="field-flag">beda</span>}</b></div>
+                    })}
                   </div>
                 })}
               </div>
@@ -3519,13 +3549,8 @@ const loadLive = async () => {
       </div>}
       {thresholdEditing && (
         <div className="threshold-editing">
-          <div className="threshold-editing-head">
-            <div>
-              <b>Atur threshold</b>
-              <p>Match untuk pasangan yang langsung dianggap sama. Review untuk pasangan yang perlu dicek manual.</p>
-            </div>
-          </div>
-          <div className="threshold-grid">
+          <div className="section-title">Atur threshold</div>
+          <div className="threshold-pair">
             <label className="threshold-field">
               <div className="threshold-label-row">
                 <span>Match threshold</span>
@@ -3690,7 +3715,10 @@ const loadLive = async () => {
                     ) : (
                       <button
                         className="text-link"
+                        disabled={!version.complete}
+                        title={version.complete ? 'Rollback ke versi ini' : 'Tidak bisa rollback: model incomplete'}
                         onClick={async () => {
+                          if (!version.complete) return
                           try {
                             await dedupApi.rollbackModel(version.version)
                             flash(`Rolled back to ${version.version}.`)
@@ -3893,7 +3921,7 @@ const loadLive = async () => {
             <div className="card-header">
               <div>
                 <h3>Supabase</h3>
-                <p>Tabel Supabase PostgreSQL — schema: public.</p>
+                <p>Tabel Supabase PostgreSQL</p>
               </div>
               <div style={{display:'flex',alignItems:'center',gap:'8px'}}>
                 <StatusPill value={supabaseStatus?.status === 'connected' ? 'Connected' : supabaseStatus ? 'Unavailable' : 'Loading…'} />
@@ -4590,6 +4618,22 @@ const loadLive = async () => {
           </footer>
         </div>
       </main>
+      {confirmDialog && (
+        <div className="modal-overlay" onClick={(e) => { if (e.target === e.currentTarget) { confirmDialog.resolve(false); setConfirmDialog(null) } }}>
+          <div className="modal-card confirm-modal" role="dialog" aria-modal="true" aria-label={confirmDialog.title}>
+            <div className="modal-header">
+              <div>
+                <h3>{confirmDialog.title}</h3>
+                <p className="modal-copy">{confirmDialog.message}</p>
+              </div>
+            </div>
+            <div className="modal-actions">
+              <Button onClick={() => { confirmDialog.resolve(false); setConfirmDialog(null) }}>Batal</Button>
+              <Button variant="primary" onClick={() => { confirmDialog.resolve(true); setConfirmDialog(null) }}>{confirmDialog.confirmLabel}</Button>
+            </div>
+          </div>
+        </div>
+      )}
       {toast && (
         <div className="toast">
           <CheckCircle2 size={16} />
