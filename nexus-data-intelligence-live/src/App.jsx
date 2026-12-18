@@ -1785,7 +1785,6 @@ const loadLive = async () => {
             caption="hasil run pipeline terakhir"
             icon={Layers3}
             tone="blue"
-            hero
           />
           <MetricCard
             label="Matches"
@@ -1803,7 +1802,6 @@ const loadLive = async () => {
             icon={ListChecks}
             tone="amber"
             trend="down"
-            hero
           />
           <MetricCard
             label="Non-matches"
@@ -2113,7 +2111,7 @@ const loadLive = async () => {
                   <CloudUpload size={18} />
                 </span>
                 <b>Import data</b>
-                <small>Upload a file or connect a source</small>
+                {liveState !== "live" ? <small>Jalankan Pipeline Pertama</small> : <small>Upload a file or connect a source</small>}
                 <ArrowRight size={16} />
               </button>
               <button onClick={() => navigate("processing")}>
@@ -2129,7 +2127,7 @@ const loadLive = async () => {
                   <ListChecks size={18} />
                 </span>
                 <b>Review matches</b>
-                <small>Resolve uncertain record pairs</small>
+                {liveStats?.review > 0 ? <small>Resolve uncertain record pairs ({liveStats.review} pasangan)</small> : <small>Resolve uncertain record pairs</small>}
                 <ArrowRight size={16} />
               </button>
             </div>

@@ -1,12 +1,35 @@
 import { getAccessToken } from "./authSession";
 
 const BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+const GET_CACHE = new Map();
+const GET_CACHE_TTL_MS = 20000;
 
 function target(path) {
   return `${BASE}${path}`;
 }
 
+function getCache(path) {
+  const item = GET_CACHE.get(path);
+  if (!item) return null;
+  if (Date.now() > item.exp) {
+    GET_CACHE.delete(path);
+    return null;
+  }
+  return item.value;
+}
+
+function setCache(path, value) {
+  GET_CACHE.set(path, { exp: Date.now() + GET_CACHE_TTL_MS, value });
+}
+
 async function apiRequest(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const useCache = method === "GET" && !options.noCache;
+  if (useCache) {
+    const cached = getCache(path);
+    if (cached !== null) return cached;
+  }
+
   const accessToken = getAccessToken();
   const headers = {
     ...(options.body instanceof FormData
@@ -27,7 +50,13 @@ async function apiRequest(path, options = {}) {
       payload?.detail || payload?.message || `HTTP ${response.status}`,
     );
   }
-  return response.status === 204 ? null : response.json();
+  const data = response.status === 204 ? null : await response.json();
+  if (method !== "GET") {
+    GET_CACHE.clear();
+  } else if (useCache && data !== null) {
+    setCache(path, data);
+  }
+  return data;
 }
 
 export const dedupApi = {

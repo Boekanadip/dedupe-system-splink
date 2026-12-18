@@ -23,6 +23,8 @@ import threading
 import uuid
 import urllib.error
 import urllib.request
+import time
+import copy
 from typing import Annotated
 from datetime import datetime, timedelta, timezone
 
@@ -1379,6 +1381,41 @@ _LAST_JOB_CACHE = {"mtime_ns": None, "job": None}
 _REVIEWED_KEYS_CACHE = {"mtime_ns": None, "keys": None}
 
 
+_API_RESPONSE_CACHE = {}
+_API_RESPONSE_CACHE_LOCK = threading.Lock()
+_API_CACHE_TTL = int(os.environ.get("NEXUS_API_CACHE_TTL", "45"))
+
+
+def _api_cache_get(key):
+    now = time.monotonic()
+    with _API_RESPONSE_CACHE_LOCK:
+        item = _API_RESPONSE_CACHE.get(key)
+        if not item:
+            return None
+        if now > item["exp"]:
+            _API_RESPONSE_CACHE.pop(key, None)
+            return None
+        return copy.deepcopy(item["value"])
+
+
+def _api_cache_set(key, value, ttl=None):
+    with _API_RESPONSE_CACHE_LOCK:
+        _API_RESPONSE_CACHE[key] = {
+            "exp": time.monotonic() + (ttl or _API_CACHE_TTL),
+            "value": copy.deepcopy(value),
+        }
+
+
+def invalidate_api_cache(prefixes=None):
+    with _API_RESPONSE_CACHE_LOCK:
+        if not prefixes:
+            _API_RESPONSE_CACHE.clear()
+            return
+        for key in list(_API_RESPONSE_CACHE):
+            if any(key.startswith(prefix) for prefix in prefixes):
+                _API_RESPONSE_CACHE.pop(key, None)
+
+
 def invalidate_predictions_cache():
     global _predictions_df, _predictions_mtime, _predictions_source, _predictions_db_failed_at
     _predictions_df = None
@@ -1392,6 +1429,7 @@ def invalidate_predictions_cache():
     _LAST_JOB_CACHE["job"] = None
     _REVIEWED_KEYS_CACHE["mtime_ns"] = None
     _REVIEWED_KEYS_CACHE["keys"] = None
+    invalidate_api_cache(("stats:", "predictions:", "entities:", "datasets:", "model:", "jobs:"))
     client = _get_redis_client()
     if client is not None:
         try:
@@ -1860,6 +1898,7 @@ def pair_decision(
     global _predictions_df, _predictions_mtime, _predictions_source
     df.loc[mask, "decision"] = decision
     _predictions_df = df
+    invalidate_api_cache(("stats:", "predictions:"))
     # Utama: sinkron ke Supabase. File lokal hanya cache opsional.
     _update_prediction_decision_in_supabase(
         audit["record_id_l"], audit["record_id_r"], decision
@@ -2485,6 +2524,10 @@ def supabase_status(request: Request):
 @app.get("/api/supabase/tables")
 def supabase_tables(request: Request):
     require_api_key(request)
+    cache_key = "datasets:tables"
+    cached = _api_cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(cached)
 
     try:
         from api.db import get_supabase_connection
@@ -2500,10 +2543,9 @@ def supabase_tables(request: Request):
 
                 tables = [row[0] for row in cursor.fetchall()]
 
-        return JSONResponse({
-            "tables": tables,
-            "total": len(tables),
-        })
+        payload = {"tables": tables, "total": len(tables)}
+        _api_cache_set(cache_key, payload, ttl=60)
+        return JSONResponse(payload)
 
     except Exception as exc:
         raise HTTPException(
@@ -2515,6 +2557,10 @@ def supabase_tables(request: Request):
 @app.get("/api/supabase/datasets")
 def supabase_datasets(request: Request):
     require_api_key(request)
+    cache_key = "datasets:supabase"
+    cached = _api_cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(cached)
 
     try:
         from api.db import get_supabase_connection
@@ -2575,10 +2621,9 @@ def supabase_datasets(request: Request):
                         "status": "Available",
                     })
 
-        return JSONResponse({
-            "datasets": datasets,
-            "total": len(datasets),
-        })
+        payload = {"datasets": datasets, "total": len(datasets)}
+        _api_cache_set(cache_key, payload, ttl=60)
+        return JSONResponse(payload)
 
     except Exception as exc:
         raise HTTPException(
@@ -3177,6 +3222,10 @@ def supabase_entities(
 ):
     """List resolved entities and their master customer representation."""
     require_api_key(request)
+    cache_key = f"entities:{run_id or 'default'}:{min_members}:{limit}"
+    cached = _api_cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(cached)
     try:
         from api.db import get_supabase_connection
         with get_supabase_connection() as conn:
@@ -3311,7 +3360,7 @@ def supabase_entities(
                 if not d.get(k):
                     d[k] = src.get(k) or d.get(k)
 
-        return JSONResponse({
+        payload = {
             "entities": records,
             "total": len(records),
             "total_entities": total_entities,
@@ -3319,7 +3368,12 @@ def supabase_entities(
             "total_records": total_records,
             "run_id": active_run,
             "min_members": min_members,
-        })
+        }
+        _api_cache_set(cache_key, payload, ttl=45)
+        # juga cache dengan key run_id aktual agar request berikutnya (default) kena
+        if not run_id and active_run:
+            _api_cache_set(f"entities:{active_run}:{min_members}:{limit}", payload, ttl=45)
+        return JSONResponse(payload)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Failed to fetch entities: {type(exc).__name__}: {exc}")
 
@@ -3425,6 +3479,7 @@ def rebuild_entity_map(request: Request, run_id: str = Query(None)):
             result = build_entity_map_from_run(target_run)
     if result is None:
         raise HTTPException(status_code=404, detail=f"Tidak ada data prediksi untuk run_id {target_run}")
+    invalidate_api_cache(("entities:", "stats:"))
     return JSONResponse({"status": "rebuilt", "run_id": target_run, **result})
 
 
@@ -4479,16 +4534,19 @@ def _load_last_run_predictions():
 
 @app.get("/api/stats")
 def stats():
-    
     job = _latest_completed_job()
     last_pairs = (job.get("pairs_scored", 0) or 0) if job else _LAST_JOB_PAIRS
     last_records = (job.get("records_count", 0) or 0) if job else _LAST_JOB_RECORDS
+    cache_key = f"stats:{(job or {}).get('job_id') or (job or {}).get('run_id') or 'none'}:{last_pairs}:{last_records}"
+    cached = _api_cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(cached)
 
     df = _load_last_run_predictions()
     if df is None:
         df = get_predictions()
     if df is None:
-        return JSONResponse({
+        payload = {
             "total_pairs": last_pairs,
             "matches": 0,
             "review": 0,
@@ -4498,7 +4556,9 @@ def stats():
             "last_run_pairs_scored": last_pairs,
             "last_run_records": last_records,
             "run_id": (job or {}).get("run_id"),
-        })
+        }
+        _api_cache_set(cache_key, payload, ttl=30)
+        return JSONResponse(payload)
 
     decisions = df["decision"].value_counts()
     review_df = df[df["decision"] == "REVIEW"]
@@ -4517,7 +4577,7 @@ def stats():
         pass
 
     avg_probability = df["match_probability"].mean()
-    return JSONResponse({
+    payload = {
         "total_pairs": len(df),
         "matches": int(decisions.get("MATCH", 0)),
         "review": review_count,
@@ -4528,7 +4588,9 @@ def stats():
         "last_run_pairs_scored": last_pairs,
         "last_run_records": last_records,
         "run_id": (job or {}).get("run_id"),
-    })
+    }
+    _api_cache_set(cache_key, payload, ttl=45)
+    return JSONResponse(payload)
 
 
 def _compute_metrics_at_thresholds(gold_df, preds_df, thresholds):
@@ -5634,6 +5696,7 @@ async def save_model_thresholds(request: Request):
     model_data["updated_at"] = datetime.now(timezone.utc).isoformat()
     MODEL_PATH.write_text(json.dumps(model_data, indent=2))
 
+    invalidate_api_cache(("model:", "stats:"))
     return JSONResponse({"status": "saved", "threshold_match": float(threshold_match), "threshold_review": float(threshold_review)})
 
 
