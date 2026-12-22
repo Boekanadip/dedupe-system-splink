@@ -290,6 +290,7 @@ def test_nexus_activity_trend_aggregates_jobs_by_day(tmp_path, monkeypatch):
     monkeypatch.setattr(nexus_api, "JOB_REGISTRY_PATH", tmp_path / "jobs.json")
     monkeypatch.setattr(nexus_api, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(nexus_api, "query_review_audit", lambda sql, parameters=(): [])
+    monkeypatch.setattr(nexus_api, "read_job_registry", lambda: json.loads((tmp_path / "jobs.json").read_text(encoding="utf-8")))
     (tmp_path / "incremental_history.jsonl").write_text(
         json.dumps({"timestamp": today.isoformat(), "rows": 8}) + "\n",
         encoding="utf-8",
@@ -488,6 +489,7 @@ def test_nexus_job_results_read_the_requested_job_artifact(tmp_path, monkeypatch
     }]}), encoding="utf-8")
     monkeypatch.setattr(nexus_api, "OUTPUT_DIR", output_dir)
     monkeypatch.setattr(nexus_api, "JOB_REGISTRY_PATH", registry_path)
+    monkeypatch.setattr(nexus_api, "read_job_registry", lambda: json.loads(registry_path.read_text(encoding="utf-8")))
     monkeypatch.setattr(
         nexus_api,
         "get_predictions",

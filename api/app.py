@@ -1075,7 +1075,7 @@ def build_dataset_schema_report(frame, mapping=None, source_columns=None):
         issues.append({
             "level": "red",
             "code": "missing_record_id",
-            "message": "Belum ada kolom penanda unik baris (id).",
+            "message": "Belum ada kolom penanda unik baris (missing required columns: record_id).",
             "hint": "Pilih kolom id di pemetaan kolom, misalnya rcd_id dipetakan ke record_id. Jika tidak ada, sistem bisa membuat id otomatis.",
         })
     elif not id_mapped:
@@ -1130,7 +1130,7 @@ def build_dataset_schema_report(frame, mapping=None, source_columns=None):
             issues.append({
                 "level": "red",
                 "code": "duplicate_record_id",
-                "message": f"Ada {duplicate_record_id} id yang duplikat.",
+                "message": f"Ada {duplicate_record_id} duplicate record_id.",
                 "hint": "Id tiap baris harus unik.",
             })
 
