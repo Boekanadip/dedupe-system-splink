@@ -10,6 +10,22 @@ import {
   CheckCheck, Terminal, PanelLeftClose, PanelLeftOpen, Sun, Moon, Copy,
 } from 'lucide-react'
 import { dedupApi, toReviewRow } from './services/dedupApi'
+import {
+  cx,
+  StatusPill,
+  AlertBanner,
+  Button,
+  Card,
+  PageHeader,
+  Table,
+  Field,
+  MiniBars,
+  Donut,
+  MetricCard,
+  StageStepper,
+  FieldDiff,
+  MatchWeightBar,
+} from './components/ui'
 
 const navigation = [
   { group: 'WORKSPACE', items: [
@@ -77,71 +93,6 @@ const toDatasetRow = dataset => ({
     : '-',
   raw: dataset,
 })
-const cx = (...values) => values.filter(Boolean).join(' ')
-
-function StatusPill({ value }) {
-  const state = String(value || '').toLowerCase()
-  const type = state === 'healthy' || state === 'ok' || state === 'available' || state === 'evaluated' || state === 'enabled' || state === 'aman' || state === 'green' ? 'good'
-    : state.includes('complete') || state === 'validated' || state === 'connected' || state === 'active' || state === 'match' ? 'good'
-    : state.includes('review') || state.includes('mapping') || state === 'draft' || state.includes('pending') || state === 'planned' || state === 'warning' || state === 'stale' || state === 'success' || state === 'perlu dicek' || state === 'yellow' ? 'warning'
-    : state.includes('fail') || state.includes('error') || state === 'disconnected' || state === 'missing' || state === 'unknown' || state === 'invalid' || state === 'disabled' || state === 'belum bisa dipakai' || state === 'red' ? 'bad'
-    : state === 'rebuilt' || state === 'ingested' || state === 'uploaded' || state === 'saved' ? 'good'
-    : state === 'duplicate' || state === 'not_run' ? 'warning' : 'neutral'
-  return <span className={`status-pill ${type}`}><i />{value}</span>
-}
-
-function AlertBanner({ tone = 'info', title, children }) {
-  const Icon = tone === 'success' ? CheckCircle2 : tone === 'warning' ? AlertTriangle : tone === 'error' ? CircleAlert : CircleAlert
-  return (
-    <div className={`alert-banner alert-${tone}`} role="status">
-      <span className="alert-icon"><Icon size={18} /></span>
-      <div className="alert-copy">
-        {title && <b>{title}</b>}
-        {children && <p>{children}</p>}
-      </div>
-    </div>
-  )
-}
-
-function Button({ children, icon: Icon, variant = 'secondary', size = '', disabled = false, onClick, className = '', type = 'button' }) {
-  return <button type={type} disabled={disabled} onClick={onClick} className={cx('button', variant, size, className)}>{Icon && <Icon size={15} strokeWidth={1.9} />}{children}</button>
-}
-
-function Card({ children, className = '', padding = '' }) {
-  return <section className={cx('card', padding, className)}>{children}</section>
-}
-
-function PageHeader({ title, subtitle, eyebrow = 'HYPERDATA', actions
-}) {
-  return (
-    <div className="page-header">
-      <div>
-        <div className="eyebrow">
-          {eyebrow} <span>/</span> {title.toUpperCase()}
-        </div>
-
-        <h1>{title}</h1>
-        <p>{subtitle}</p>
-      </div>
-
-      <div className="page-actions">
-        {actions}
-      </div>
-    </div>
-  );
-}
-
-function Table({ columns, rows, empty = 'No records found', rowKey = 'id' }) {
-  return <div className="table-scroll"><table className="data-table"><thead><tr>{columns.map((column) => <th key={column.key} className={column.className || ''}>{column.label}</th>)}</tr></thead><tbody>{rows.length ? rows.map((row, index) => <tr key={row[rowKey] || index}>{columns.map((column) => <td key={column.key} className={column.className || ''}>{column.render ? column.render(row) : row[column.key]}</td>)}</tr>) : <tr><td colSpan={columns.length}><div className="empty-inline"><SearchX size={18} />{empty}</div></td></tr>}</tbody></table></div>
-}
-
-function Field({ label, hint, children }) {
-  return <label className="field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>
-}
-
-function MiniBars({ values }) {
-  return <div className="mini-bars" aria-hidden="true">{values.map((value, index) => <span key={index} style={{ height: `${value}%` }} />)}</div>
-}
 
 const activityRanges = {
   '7d': { days: 7, interval: 'day', label: 'Last 7 days' },
@@ -238,7 +189,7 @@ function ActivityTrendChart({ points = [], interval }) {
   const shortLabel = point => {
     const bucket = bucketOf(point);
 
-    if (!bucket) return "—";
+    if (!bucket) return "â€”";
 
     if (interval === "hour") {
       return bucket.slice(11, 16) || bucket.slice(5);
@@ -249,8 +200,8 @@ function ActivityTrendChart({ points = [], interval }) {
 
   const fullLabel = point =>
     `${bucketOf(point) || "Unknown interval"}: ` +
-    `${Number(point.processed || 0).toLocaleString()} processed · ` +
-    `${point.runs || 0} runs · ` +
+    `${Number(point.processed || 0).toLocaleString()} processed Â· ` +
+    `${point.runs || 0} runs Â· ` +
     `${point.reviews || 0} reviews`;
 
   const yLabels = [
@@ -388,7 +339,7 @@ function ActivityTrendChart({ points = [], interval }) {
             <span className="trend-tooltip-label">{bucketOf(activePoint) || 'Unknown interval'}</span>
             <strong>{Number(activePoint.processed || 0).toLocaleString()}</strong>
             <span>Records processed</span>
-            <span>{activePoint.runs || 0} runs · {activePoint.reviews || 0} reviews</span>
+            <span>{activePoint.runs || 0} runs Â· {activePoint.reviews || 0} reviews</span>
           </div>
         </div>
       </div>
@@ -425,51 +376,6 @@ function SpringCheck({ label, checked, onChange, disabled = false }) {
       </span>
       <span className="spring-check__label">{label}</span>
     </label>
-  )
-}
-
-function Donut({ segments, total, hoveredIndex, onHoverChange }) {
-  let offset = 0
-  const colors = ['#32A789', '#E7AB4C', '#A9B4C6']
-  const labels = ['Matched', 'Review', 'Non-match']
-  const centerValue = hoveredIndex === null ? total : segments[hoveredIndex]
-  const centerLabel = hoveredIndex === null ? 'pairs' : labels[hoveredIndex]
-  return <svg className="donut-svg" viewBox="0 0 120 120" role="img" aria-label="Decision distribution from prediction data" onMouseLeave={() => onHoverChange(null)}>{segments.map((value, index) => { const dash = (value / total) * 270.2; const node = <circle key={index} cx="60" cy="60" r="43" fill="none" stroke={colors[index]} strokeWidth={hoveredIndex === null || hoveredIndex === index ? 13 : 9} opacity={hoveredIndex === null || hoveredIndex === index ? 1 : .32} strokeDasharray={`${dash} ${270.2 - dash}`} strokeDashoffset={-offset} transform="rotate(-90 60 60)" strokeLinecap="butt" onMouseEnter={() => onHoverChange(index)} />; offset += dash; return node })}<text x="60" y="57" textAnchor="middle" className="donut-value">{centerValue.toLocaleString()}</text><text x="60" y="72" textAnchor="middle" className="donut-label">{centerLabel}</text></svg>
-}
-
-function MetricCard({
-  label,
-  value,
-  change,
-  caption,
-  icon: Icon,
-  tone = 'blue',
-  trend = 'up'
-}) {
-  return (
-    <Card className="metric-card">
-      <div className="metric-top">
-        <span>{label}</span>
-
-        <span className={`metric-icon ${tone}`}>
-          {Icon && <Icon size={18} />}
-        </span>
-      </div>
-
-      <div className="metric-value">{value}</div>
-
-      <div className="metric-bottom">
-        <span className={trend === 'down' ? 'trend-down' : 'trend-up'}>
-          {trend === 'down'
-            ? <ArrowDownRight size={13} />
-            : <ArrowUpRight size={13} />
-          }
-          {change}
-        </span>
-
-        <span>{caption}</span>
-      </div>
-    </Card>
   )
 }
 
@@ -543,7 +449,7 @@ const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
   const retrainOffset = useRef(0)
   const [jobDataset, setJobDataset] = useState('')
   const [jobEngine, setJobEngine] = useState('splink_duckdb')
-  const [jobName, setJobName] = useState('Customer deduplication · Q4')
+  const [jobName, setJobName] = useState('Customer deduplication Â· Q4')
   const [jobRunning, setJobRunning] = useState(false)
   const [jobElapsed, setJobElapsed] = useState(0)
   const [lastJob, setLastJob] = useState(null)
@@ -764,8 +670,8 @@ const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
     const query = globalSearch.trim().toLowerCase()
     if (!query) return []
     const pages = navigation.flatMap(group => group.items).filter(item => item.label.toLowerCase().includes(query)).map(item => ({ type: 'page', id: item.id, title: item.label, detail: 'Open workspace page' }))
-    const data = datasets.filter(item => `${item.name} ${item.id}`.toLowerCase().includes(query)).slice(0, 4).map(item => ({ type: 'dataset', id: item.id, title: item.name, detail: `Dataset · ${item.status}` }))
-    const history = runs.filter(item => `${item.id} ${item.dataset}`.toLowerCase().includes(query)).slice(0, 3).map(item => ({ type: 'run', id: item.id, title: item.id, detail: `Run · ${item.dataset}` }))
+    const data = datasets.filter(item => `${item.name} ${item.id}`.toLowerCase().includes(query)).slice(0, 4).map(item => ({ type: 'dataset', id: item.id, title: item.name, detail: `Dataset Â· ${item.status}` }))
+    const history = runs.filter(item => `${item.id} ${item.dataset}`.toLowerCase().includes(query)).slice(0, 3).map(item => ({ type: 'run', id: item.id, title: item.id, detail: `Run Â· ${item.dataset}` }))
     const tables = databaseTables.filter(table => table.toLowerCase().includes(query)).slice(0, 3).map(table => ({ type: 'table', id: table, title: table, detail: 'Database table' }))
     return [...pages, ...data, ...history, ...tables, ...backendSearchResults].slice(0, 7)
   }, [globalSearch, datasets, runs, databaseTables, backendSearchResults])
@@ -808,16 +714,16 @@ const [reviewQueueLoading, setReviewQueueLoading] = useState(false)
       const items = (payload.jobs || []).map(job => ({
         id: job.id,
         dataset: job.dataset_name || job.dataset_id || 'Dataset unavailable',
-        dataset_source: job.dataset_source || '—',
+        dataset_source: job.dataset_source || 'â€”',
         started: job.created_at ? new Date(job.created_at).toLocaleString() : 'Timestamp unavailable',
-        completed: job.completion_time ? new Date(job.completion_time).toLocaleString() : '—',
-        duration: job.duration || '—',
+        completed: job.completion_time ? new Date(job.completion_time).toLocaleString() : 'â€”',
+        duration: job.duration || 'â€”',
         status: job.status || 'Unknown',
         match_count: job.match_count,
         review_count: job.review_count,
         non_match_count: job.non_match_count,
         decision_counts_source: job.decision_counts_source || 'unavailable',
-        model_version: job.model_version || '—',
+        model_version: job.model_version || 'â€”',
         pipeline_stages: job.pipeline_stages,
       }))
       setRuns(current => append ? [...current, ...items] : items)
@@ -1170,8 +1076,8 @@ const loadLive = async () => {
             setBackendSearchResults((payload.results || []).slice(0, 5).map(pair => ({
               type: 'pair',
               id: `${pair.record_id_l}__${pair.record_id_r}`,
-              title: `${pair.record_id_l} ↔ ${pair.record_id_r}`,
-              detail: `${pair.decision} · ${Number(pair.match_probability).toFixed(4)}`,
+              title: `${pair.record_id_l} â†” ${pair.record_id_r}`,
+              detail: `${pair.decision} Â· ${Number(pair.match_probability).toFixed(4)}`,
             })))
           }
         })
@@ -1458,7 +1364,7 @@ const loadLive = async () => {
         throw new Error('The backend did not confirm that a processing job was created.')
       }
       setLastJob(response.job)
-      flash(`Processing run ${response.job.id} completed! Scored ${response.job.pairs_scored || 0} pairs in ${response.job.duration || '—'}.`)
+      flash(`Processing run ${response.job.id} completed! Scored ${response.job.pairs_scored || 0} pairs in ${response.job.duration || 'â€”'}.`)
       await loadRuns(1, false)
       await loadReviewQueue(1, false)
       try {
@@ -1538,6 +1444,40 @@ const loadLive = async () => {
       setReviewDecisionSaving(false)
     }
   }
+
+  useEffect(() => {
+    if (activePage !== 'review') return undefined
+    const handleKeyDown = (event) => {
+      const tag = event.target?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) return
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      const key = event.key.toLowerCase()
+      if (key === 'arrowdown' || key === 'arrowup') {
+        if (!visibleReviews.length) return
+        event.preventDefault()
+        const idx = visibleReviews.findIndex((item) => item.id === selectedReview?.id)
+        const nextIdx = key === 'arrowdown'
+          ? Math.min(visibleReviews.length - 1, idx + 1)
+          : Math.max(0, idx <= 0 ? 0 : idx - 1)
+        setSelectedReview(visibleReviews[nextIdx])
+        return
+      }
+      if (!selectedReview || reviewDecisionSaving || liveState !== 'live') return
+      if (key === 'a') {
+        event.preventDefault()
+        decideReview('MATCH')
+      } else if (key === 'r') {
+        event.preventDefault()
+        decideReview('NON_MATCH')
+      } else if (key === 's') {
+        event.preventDefault()
+        decideReview('REVIEW')
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [activePage, visibleReviews, selectedReview, reviewDecisionSaving, liveState])
+
   const submitBulkReview = async () => {
     const pairIds = Array.from(selectedReviewIds)
     if (!pairIds.length || bulkReviewSaving) return
@@ -1695,7 +1635,7 @@ const loadLive = async () => {
     const percentage = value =>
       distributionTotal
         ? `${((value / distributionTotal) * 100).toFixed(1)}%`
-        : '—'
+        : 'â€”'
 
     const sortedActivity = [...activityFeed].sort((a, b) => {
       const ta = a?.time ? new Date(a.time).getTime() : 0
@@ -1759,7 +1699,7 @@ const loadLive = async () => {
                 ? "Live data dari backend"
                 : liveState === "offline"
                   ? "Backend tidak tersedia"
-                  : "Menghubungkan ke backend…"}
+                  : "Menghubungkan ke backendâ€¦"}
             </b>
             <p>
               {liveState === "live"
@@ -1780,7 +1720,7 @@ const loadLive = async () => {
         <div className="metrics-grid">
           <MetricCard
             label="Pairs scored"
-            value={liveStats ? liveStats.total_pairs.toLocaleString() : "—"}
+            value={liveStats ? liveStats.total_pairs.toLocaleString() : "â€”"}
             change={liveState === "live" ? "LIVE" : "OFFLINE"}
             caption="hasil run pipeline terakhir"
             icon={Layers3}
@@ -1788,16 +1728,16 @@ const loadLive = async () => {
           />
           <MetricCard
             label="Matches"
-            value={liveStats ? liveStats.matches.toLocaleString() : "—"}
-            change={liveState === "live" ? "LIVE" : "—"}
+            value={liveStats ? liveStats.matches.toLocaleString() : "â€”"}
+            change={liveState === "live" ? "LIVE" : "â€”"}
             caption="match_threshold"
             icon={Workflow}
             tone="violet"
           />
           <MetricCard
             label="Awaiting review"
-            value={liveStats ? liveStats.review.toLocaleString() : "—"}
-            change={liveState === "live" ? "LIVE" : "—"}
+            value={liveStats ? liveStats.review.toLocaleString() : "â€”"}
+            change={liveState === "live" ? "LIVE" : "â€”"}
             caption="review queue"
             icon={ListChecks}
             tone="amber"
@@ -1805,8 +1745,8 @@ const loadLive = async () => {
           />
           <MetricCard
             label="Non-matches"
-            value={liveStats ? liveStats.non_matches.toLocaleString() : "—"}
-            change={liveState === "live" ? "LIVE" : "—"}
+            value={liveStats ? liveStats.non_matches.toLocaleString() : "â€”"}
+            change={liveState === "live" ? "LIVE" : "â€”"}
             caption="hasil run terakhir"
             icon={CheckCheck}
             tone="mint"
@@ -1818,7 +1758,7 @@ const loadLive = async () => {
               <div>
                 <h3>Processing activity</h3>
                 <p>
-                  {activityRanges[trendRange].label} · records from
+                  {activityRanges[trendRange].label} Â· records from
                   /api/activity/trend
                 </p>
               </div>
@@ -1860,7 +1800,7 @@ const loadLive = async () => {
             ) : activityTrendLoading && !activityTrend.length ? (
               <div className="empty-state small-empty">
                 <RefreshCw size={20} />
-                <b>Loading activity trend…</b>
+                <b>Loading activity trendâ€¦</b>
                 <span>Reading /api/activity/trend</span>
               </div>
             ) : activityTrend.length ? (
@@ -1881,7 +1821,7 @@ const loadLive = async () => {
                 <b>
                   {activityTrendMeta
                     ? activityTrendMeta.total.toLocaleString()
-                    : "—"}
+                    : "â€”"}
                 </b>
               </span>
               <span>
@@ -1892,7 +1832,7 @@ const loadLive = async () => {
                 <b>
                   {activityTrendMeta
                     ? activityTrendMeta.average.toLocaleString()
-                    : "—"}
+                    : "â€”"}
                 </b>
               </span>
             </div>
@@ -1961,7 +1901,7 @@ const loadLive = async () => {
                   </div>
                   <div className="compact-run-main">
                     <b>
-                      {run.id} <span>· {run.dataset}</span>
+                      {run.id} <span>Â· {run.dataset}</span>
                     </b>
                     <small>{run.started}</small>
                   </div>
@@ -2004,7 +1944,7 @@ const loadLive = async () => {
                         hour: "2-digit",
                         minute: "2-digit",
                       })
-                    : "—";
+                    : "â€”";
 
                   return (
                     <div
@@ -2041,10 +1981,10 @@ const loadLive = async () => {
               <StatusPill value={mlHealth?.status || "Not available"} />
             </div>
             <div className="de-kpi-grid">
-              <div><span>Active model</span><b>{mlHealth?.model?.version || "—"}</b></div>
-              <div><span>Precision</span><b>{typeof mlHealth?.metrics?.precision === "number" ? mlHealth.metrics.precision.toFixed(3) : "—"}</b></div>
-              <div><span>Recall</span><b>{typeof mlHealth?.metrics?.recall === "number" ? mlHealth.metrics.recall.toFixed(3) : "—"}</b></div>
-              <div><span>F1 score</span><b>{typeof mlHealth?.metrics?.f1 === "number" ? mlHealth.metrics.f1.toFixed(3) : "—"}</b></div>
+              <div><span>Active model</span><b>{mlHealth?.model?.version || "â€”"}</b></div>
+              <div><span>Precision</span><b>{typeof mlHealth?.metrics?.precision === "number" ? mlHealth.metrics.precision.toFixed(3) : "â€”"}</b></div>
+              <div><span>Recall</span><b>{typeof mlHealth?.metrics?.recall === "number" ? mlHealth.metrics.recall.toFixed(3) : "â€”"}</b></div>
+              <div><span>F1 score</span><b>{typeof mlHealth?.metrics?.f1 === "number" ? mlHealth.metrics.f1.toFixed(3) : "â€”"}</b></div>
             </div>
             <div className="alert-list">
               {(mlHealth?.alerts || []).map(alert => <div className="ml-alert" key={alert.code}><AlertTriangle size={14} /><span>{alert.message}</span></div>)}
@@ -2061,10 +2001,10 @@ const loadLive = async () => {
               </div>
             </div>
             <div className="de-kpi-grid">
-              <div><span>Records in</span><b>{pipelineHealth?.row_counts?.records_in?.toLocaleString?.() || "—"}</b></div>
-              <div><span>Pairs scored</span><b>{pipelineHealth?.row_counts?.pairs_scored?.toLocaleString?.() || "—"}</b></div>
-              <div><span>Quality status</span><b>{dataQuality?.status || "—"}</b></div>
-              <div><span>Issues</span><b>{dataQuality?.issues?.length ?? "—"}</b></div>
+              <div><span>Records in</span><b>{pipelineHealth?.row_counts?.records_in?.toLocaleString?.() || "â€”"}</b></div>
+              <div><span>Pairs scored</span><b>{pipelineHealth?.row_counts?.pairs_scored?.toLocaleString?.() || "â€”"}</b></div>
+              <div><span>Quality status</span><b>{dataQuality?.status || "â€”"}</b></div>
+              <div><span>Issues</span><b>{dataQuality?.issues?.length ?? "â€”"}</b></div>
             </div>
             <div className="stage-list">
               {(pipelineHealth?.stages || []).map(stage => (
@@ -2079,7 +2019,7 @@ const loadLive = async () => {
             <div className="card-header">
               <div>
                 <h3>Data lineage</h3>
-                <p>Dataset → run → output artefacts</p>
+                <p>Dataset â†’ run â†’ output artefacts</p>
               </div>
               <Database size={18} />
             </div>
@@ -2148,7 +2088,7 @@ const loadLive = async () => {
             </p>
             <div className="engine-meta">
               <span>
-                Runtime <b>Python · DuckDB</b>
+                Runtime <b>Python Â· DuckDB</b>
               </span>
               <span>
                 Adapter <b>Pending</b>
@@ -2189,7 +2129,7 @@ const loadLive = async () => {
         />
         <MetricCard
           label="Healthy connections"
-          value={databaseStatus?.status === "connected" ? "01 / 01" : "—"}
+          value={databaseStatus?.status === "connected" ? "01 / 01" : "â€”"}
           change={databaseStatus?.status === "connected" ? "Connected" : "Unavailable"}
           caption={databaseStatus?.status === "connected" ? "splink_data read-only" : "database not connected"}
           icon={ShieldCheck}
@@ -2248,7 +2188,7 @@ const loadLive = async () => {
                 Choose a file
               </Button>
               <small>
-                CSV or Parquet · Columns mapped before the upload is registered
+                CSV or Parquet Â· Columns mapped before the upload is registered
               </small>
             </div>
             <div className="source-guidance">
@@ -2298,7 +2238,7 @@ const loadLive = async () => {
                   <h3>Supabase PostgreSQL</h3>
                   <StatusPill value={databaseStatus?.status === "connected" ? "Connected" : "Unavailable"} />
                 </div>
-                <p>Supabase PostgreSQL · schema public · Read-only API inspection</p>
+                <p>Supabase PostgreSQL Â· schema public Â· Read-only API inspection</p>
 
                 <small>
                   Last checked:{" "}
@@ -2658,7 +2598,7 @@ const loadLive = async () => {
                     <option value="">Select an uploaded dataset</option>
                     {backendDatasets.map((item) => (
                       <option key={item.id} value={item.id}>
-                        {item.name} · {item.rows} rows · {item.status}
+                        {item.name} Â· {item.rows} rows Â· {item.status}
                       </option>
                     ))}
                   </select>
@@ -2679,7 +2619,7 @@ const loadLive = async () => {
                       Comparison columns
                     </span>
                     <small>
-                      Pilih kolom standar untuk pembanding ·{" "}
+                      Pilih kolom standar untuk pembanding Â·{" "}
                       {selectedColumns.length}/
                       {availableComparisonColumns.length} dipilih
                     </small>
@@ -2735,12 +2675,12 @@ const loadLive = async () => {
                   <small>
                     {backendDatasets.find(
                       (item) => item.id === selectedBackendDatasetId,
-                    )?.rows || "—"}{" "}
-                    records ·{" "}
+                    )?.rows || "â€”"}{" "}
+                    records Â·{" "}
                     {backendDatasets.find(
                       (item) => item.id === selectedBackendDatasetId,
-                    )?.columns || "—"}{" "}
-                    columns · Backend dataset
+                    )?.columns || "â€”"}{" "}
+                    columns Â· Backend dataset
                   </small>
                 </div>
                 <StatusPill
@@ -2781,7 +2721,7 @@ const loadLive = async () => {
                     <span className="engine-select-text">
                       <b>{engine.name}</b>
                       <small>
-                        {engine.family} · {engine.runtime}
+                        {engine.family} Â· {engine.runtime}
                       </small>
                     </span>
                     <span className="engine-select-state">
@@ -2813,6 +2753,7 @@ const loadLive = async () => {
                   </p>
                 </div>
               </div>
+              <StageStepper status={lastJob?.status} activeStage={lastJob?.current_stage} />
               <div className="pipeline-list">
                 {steps.map((step, index) => (
                   <div className={`pipeline-row ${stageClass[stageStatus[index]?.status] || 'pending'}`} key={step}>
@@ -2855,7 +2796,7 @@ const loadLive = async () => {
               <div className="summary-pair">
                 <span>Processing engine</span>
                 <b>
-                  {engines.find((item) => item.id === jobEngine)?.name || "—"}
+                  {engines.find((item) => item.id === jobEngine)?.name || "â€”"}
                 </b>
               </div>
               <div className="summary-pair">
@@ -2931,7 +2872,7 @@ const loadLive = async () => {
                     ? `${jobElapsed}s`
                     : lastJob
                       ? `${lastJob.duration || "done"}`
-                      : "—"}
+                      : "â€”"}
                 </b>
                 <span>
                   {jobRunning
@@ -2950,9 +2891,9 @@ const loadLive = async () => {
                 </div>
                 <code>
                   {jobRunning
-                    ? `[fastapi] Processing ${selectedColumns.length > 0 ? selectedColumns.length + " selected column(s)" : "all columns"}… ${jobElapsed}s elapsed`
+                    ? `[fastapi] Processing ${selectedColumns.length > 0 ? selectedColumns.length + " selected column(s)" : "all columns"}â€¦ ${jobElapsed}s elapsed`
                     : lastJob
-                      ? `[${lastJob.id}] Completed in ${lastJob.duration} · ${lastJob.pairs_scored || 0} pairs · ${lastJob.records_count || 0} records`
+                      ? `[${lastJob.id}] Completed in ${lastJob.duration} Â· ${lastJob.pairs_scored || 0} pairs Â· ${lastJob.records_count || 0} records`
                       : "No job has been created yet."}
                 </code>
               </div>
@@ -2991,12 +2932,12 @@ const loadLive = async () => {
         }
       />
       <div className="review-kpis">
-        <div><span className="kpi-dot amber"/><div><b>{liveStats ? liveStats.review.toLocaleString() : '—'}</b><small>Awaiting review</small></div></div>
-        <div><span className="kpi-dot mint"/><div><b>{reviewSummary ? reviewSummary.reviewed_today.toLocaleString() : '—'}</b><small>Reviewed today (audit)</small></div></div>
-        <div><span className="kpi-dot blue"/><div><b>{reviewSummary?.agreement_rate !== null && reviewSummary?.agreement_rate !== undefined ? `${(reviewSummary.agreement_rate * 100).toFixed(1)}%` : '—'}</b><small>{reviewSummary?'Agreement rate (audit)':'Agreement rate unavailable'}</small></div></div>
+        <div><span className="kpi-dot amber"/><div><b>{liveStats ? liveStats.review.toLocaleString() : 'â€”'}</b><small>Awaiting review</small></div></div>
+        <div><span className="kpi-dot mint"/><div><b>{reviewSummary ? reviewSummary.reviewed_today.toLocaleString() : 'â€”'}</b><small>Reviewed today (audit)</small></div></div>
+        <div><span className="kpi-dot blue"/><div><b>{reviewSummary?.agreement_rate !== null && reviewSummary?.agreement_rate !== undefined ? `${(reviewSummary.agreement_rate * 100).toFixed(1)}%` : 'â€”'}</b><small>{reviewSummary?'Agreement rate (audit)':'Agreement rate unavailable'}</small></div></div>
       </div>
       <div className="review-progress">
-        <div><span>Queue share</span><b>{liveStats ? `${Math.round(liveStats.review / Math.max(liveStats.total_pairs,1) * 100)}%` : '—'}</b></div>
+        <div><span>Queue share</span><b>{liveStats ? `${Math.round(liveStats.review / Math.max(liveStats.total_pairs,1) * 100)}%` : 'â€”'}</b></div>
         <div className="progress-track"><span style={{width:liveStats ? `${Math.round(liveStats.review / Math.max(liveStats.total_pairs,1) * 100)}%` : '0%'}}/></div>
       </div>
       <div className="review-workspace">
@@ -3011,7 +2952,7 @@ const loadLive = async () => {
             {reviewTab==='queue'
               ? <div className="select-wrap"><Filter size={14}/><select aria-label="Filter pairs by decision" value={reviewDecisionFilter} onChange={event=>setReviewDecisionFilter(event.target.value)}><option value="REVIEW">REVIEW</option><option value="MATCH">MATCH</option><option value="NON_MATCH">NON_MATCH</option></select></div>
               : reviewTab==='gold'
-                ? <Button icon={RefreshCw} disabled={goldLabelsLoading} onClick={loadGoldLabels}>{goldLabelsLoading ? 'Loading…' : 'Refresh'}</Button>
+                ? <Button icon={RefreshCw} disabled={goldLabelsLoading} onClick={loadGoldLabels}>{goldLabelsLoading ? 'Loadingâ€¦' : 'Refresh'}</Button>
                 : <span className="status-pill good"><i/>Audit live</span>}
           </div>
           {reviewTab === 'history' ? (
@@ -3025,7 +2966,7 @@ const loadLive = async () => {
                 </div>
               ))}
               {!reviewHistoryError && !reviewHistoryLoading && reviewHistory.length === 0 && <div className="empty-state small-empty"><SearchX size={22}/><b>No audit decisions yet</b><span>Saved review decisions will appear here.</span></div>}
-              {reviewHistoryLoading && <div className="empty-state small-empty"><span>Loading review history…</span></div>}
+              {reviewHistoryLoading && <div className="empty-state small-empty"><span>Loading review historyâ€¦</span></div>}
             </div>
           ) : reviewTab === 'gold' ? (
             <div className="pair-list">
@@ -3034,11 +2975,11 @@ const loadLive = async () => {
                 <div className="pair-item" key={item.label_id}>
                   <div className="pair-item-top"><b>{item.record_id_l}__{item.record_id_r}</b><StatusPill value={item.label}/></div>
                   <p>{item.reason || 'No reason provided'}</p>
-                  <div className="pair-item-bottom"><small>{item.split === 'eval' ? 'Holdout (eval)' : 'Train'}</small><small>{item.reviewer || 'Unknown reviewer'} · {item.reviewed_at ? new Date(item.reviewed_at).toLocaleString() : 'Timestamp unavailable'}</small></div>
+                  <div className="pair-item-bottom"><small>{item.split === 'eval' ? 'Holdout (eval)' : 'Train'}</small><small>{item.reviewer || 'Unknown reviewer'} Â· {item.reviewed_at ? new Date(item.reviewed_at).toLocaleString() : 'Timestamp unavailable'}</small></div>
                 </div>
               ))}
               {!goldLabelsError && !goldLabelsLoading && goldLabels.length === 0 && <div className="empty-state small-empty"><SearchX size={22}/><b>No gold labels yet</b><span>Save a MATCH or NON_MATCH decision in the pair queue to create a gold label.</span></div>}
-              {goldLabelsLoading && <div className="empty-state small-empty"><span>Loading gold labels…</span></div>}
+              {goldLabelsLoading && <div className="empty-state small-empty"><span>Loading gold labelsâ€¦</span></div>}
             </div>
           ) : (
             <div className="pair-list">
@@ -3071,9 +3012,9 @@ const loadLive = async () => {
                 </div>
               ))}
               {!reviewQueueError && !reviewQueueLoading && visibleReviews.length === 0 && (
-                <div className="empty-state small-empty"><SearchX size={22}/><b>{liveState==='loading' || reviewQueueLoading ? 'Loading live pairs…' : liveState==='offline' ? 'Backend unavailable' : 'No pairs in this view'}</b><span>{reviewQueueError || (liveState==='live' ? 'Try another decision filter or refresh the queue.' : 'Live review data is not available.')}</span></div>
+                <div className="empty-state small-empty"><SearchX size={22}/><b>{liveState==='loading' || reviewQueueLoading ? 'Loading live pairsâ€¦' : liveState==='offline' ? 'Backend unavailable' : 'No pairs in this view'}</b><span>{reviewQueueError || (liveState==='live' ? 'Try another decision filter or refresh the queue.' : 'Live review data is not available.')}</span></div>
               )}
-              {reviewQueueLoading && reviews.length > 0 && <div className="empty-state small-empty"><span>Loading more pairs…</span></div>}
+              {reviewQueueLoading && reviews.length > 0 && <div className="empty-state small-empty"><span>Loading more pairsâ€¦</span></div>}
             </div>
           )}
           <div className="review-list-footer">
@@ -3087,14 +3028,14 @@ const loadLive = async () => {
                 ? loadReviewHistory(reviewHistoryPage + 1, true)
                 : loadReviewQueue(reviewQueuePage + 1, true)}
             >
-              {reviewTab==='history' ? (reviewHistoryLoading ? 'Loading…' : 'Load more history') : (reviewQueueLoading ? 'Loading…' : 'Load more pairs')} <ChevronDown size={14}/>
+              {reviewTab==='history' ? (reviewHistoryLoading ? 'Loadingâ€¦' : 'Load more history') : (reviewQueueLoading ? 'Loadingâ€¦' : 'Load more pairs')} <ChevronDown size={14}/>
             </button>
             )}
           </div>
         </Card>
         <Card className="review-detail-card">
-          <div className="review-detail-head"><div><span className="section-kicker">PAIR INSPECTION</span><h3>{selectedReview?.id || 'Select a pair'}</h3><p>Compare source attributes and decision evidence.</p></div><StatusPill value={selectedReview?.decision || 'No selection'}/></div>
-          {pairDetailLoading && <div className="empty-state small-empty"><span>Loading pair detail…</span></div>}
+          <div className="review-detail-head"><div><span className="section-kicker">PAIR INSPECTION</span><h3 className="mono-id">{selectedReview?.id || 'Select a pair'}</h3><p>Compare source attributes and decision evidence.</p></div><StatusPill value={selectedReview?.decision || 'No selection'}/></div>
+          {pairDetailLoading && <div className="empty-state small-empty"><span>Loading pair detailâ€¦</span></div>}
           {pairDetailError && <div className="empty-state small-empty"><b>Could not load pair detail</b><span>{pairDetailError}</span><Button onClick={() => setPairDetailRetry(value => value + 1)}>Retry</Button></div>}
           {!selectedReview && !pairDetailLoading && !pairDetailError && <div className="empty-state small-empty"><span>Select a pair to inspect its records.</span></div>}
           {selectedReview && !pairDetailLoading && !pairDetailError && pairDetail && (
@@ -3113,11 +3054,11 @@ const loadLive = async () => {
                     { label: 'Full address', value: [record.address, record.city, record.state, record.country].filter(Boolean).join(', '), other: [other.address, other.city, other.state, other.country].filter(Boolean).join(', ') },
                   ]
                   return <div className="record-card" key={key}>
-                    <span className="record-label">RECORD {key === 'record_a' ? 'A' : 'B'}</span><h4>{record.record_id || '—'}</h4>
+                    <span className="record-label">RECORD {key === 'record_a' ? 'A' : 'B'}</span><h4 className="mono-id">{record.record_id || '—'}</h4>
                     {fields.map(f => {
                       const same = norm(f.value) && norm(f.value) === norm(f.other)
                       const diff = norm(f.value) && norm(f.other) && !same
-                      return <div key={f.label}><small>{f.label}</small><b className={same ? 'field-match' : diff ? 'field-diff' : ''}>{f.value || '—'}{same && <span className="field-flag">cocok</span>}{diff && <span className="field-flag">beda</span>}</b></div>
+                      return <div key={f.label}><small>{f.label}</small><b className={same ? 'field-match' : diff ? 'field-diff' : ''}>{diff ? <FieldDiff value={f.value} compareTo={f.other} /> : (f.value || '—')}{same && <span className="field-flag">cocok</span>}{diff && <span className="field-flag">beda</span>}</b></div>
                     })}
                   </div>
                 })}
@@ -3125,6 +3066,7 @@ const loadLive = async () => {
               <div className="match-evidence">
                 <div className="evidence-head"><div><b>Model evidence</b><small>Live pair evidence from Splink</small></div><strong>{Math.round(selectedReview.score*100)}<small>%</small></strong></div>
                 <div className="evidence-track"><span style={{width:`${selectedReview.score*100}%`}}/></div>
+                <MatchWeightBar weight={pairDetail.match_weight ?? (selectedReview.score * 10 - 5)} />
                 <p>{selectedReview.reason}</p>
               </div>
               <div className="decision-panel">
@@ -3145,6 +3087,12 @@ const loadLive = async () => {
                   <Button variant="danger" icon={X} disabled={reviewDecisionSaving || liveState !== 'live'} onClick={() => decideReview('NON_MATCH')}>Not a match</Button>
                   <Button icon={Clock3} disabled={reviewDecisionSaving || liveState !== 'live'} onClick={() => decideReview('REVIEW')}>Keep in review</Button>
                 </div>
+                <div className="shortcut-bar" aria-label="Keyboard shortcuts">
+                  <span><kbd>A</kbd> Confirm</span>
+                  <span><kbd>R</kbd> Not a match</span>
+                  <span><kbd>S</kbd> Keep in review</span>
+                  <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+                </div>
               </div>
             </>
           )}
@@ -3164,7 +3112,7 @@ const loadLive = async () => {
         subtitle={meta[1]}
         actions={
           <Button icon={RefreshCw} disabled={entitiesLoading} onClick={loadEntities}>
-            {entitiesLoading ? 'Refreshing…' : 'Refresh'}
+            {entitiesLoading ? 'Refreshingâ€¦' : 'Refresh'}
           </Button>
         }
       />
@@ -3237,7 +3185,7 @@ const loadLive = async () => {
                   <div className="pair-names">
                     <span>{[ent.first_name, ent.last_name].filter(Boolean).join(' ') || ent.master_record_id}</span>
                   </div>
-                  <p>{ent.city ? `${ent.city} · ` : ''}{ent.email || ent.phone_number || 'Master identity profile'}</p>
+                  <p>{ent.city ? `${ent.city} Â· ` : ''}{ent.email || ent.phone_number || 'Master identity profile'}</p>
                   <div className="pair-item-bottom">
                     <small>{ent.member_count} member records</small>
                     <small>{ent.updated_at ? new Date(ent.updated_at).toLocaleDateString() : 'Tanggal tidak tersedia'}</small>
@@ -3279,6 +3227,7 @@ const loadLive = async () => {
                   <SearchX size={22}/>
                   <b>Belum ada entity dengan 2+ member</b>
                   <span>Jalankan pipeline sampai tahap entity clustering untuk run ini.</span>
+                  <Button variant="primary" size="small" onClick={() => setActivePage('processing')}>Jalankan pipeline</Button>
                 </div>
               )}
             </div>
@@ -3335,7 +3284,7 @@ const loadLive = async () => {
           <div className="review-detail-head">
             <div>
               <span className="section-kicker">ENTITY REPRESENTATION</span>
-              <h3>{selectedEntity?.entity_id || 'Select an entity'}</h3>
+              <h3 className="mono-id">{selectedEntity?.entity_id || 'Select an entity'}</h3>
               <p>Master golden customer profile and source records membership.</p>
             </div>
             {selectedEntity && <StatusPill value={selectedEntity.entity_status || 'ACTIVE'} />}
@@ -3345,7 +3294,7 @@ const loadLive = async () => {
             <>
               <div className="record-card" style={{ marginBottom: '14px' }}>
                 <span className="record-label">MASTER GOLDEN CUSTOMER</span>
-                <h4>{selectedEntity.master_record_id || selectedEntity.entity_id}</h4>
+                <h4 className="mono-id">{selectedEntity.master_record_id || selectedEntity.entity_id}</h4>
                 <div><small>Full name</small><b>{[selectedEntity.first_name, selectedEntity.last_name].filter(Boolean).join(' ') || 'Tidak ada'}</b></div>
                 <div><small>Email</small><b>{selectedEntity.email || 'Tidak ada'}</b></div>
                 <div><small>Phone</small><b>{selectedEntity.phone_number || 'Tidak ada'}</b></div>
@@ -3360,7 +3309,7 @@ const loadLive = async () => {
               </div>
 
               {entityMembersLoading && (
-                <div className="empty-state small-empty"><span>Loading member records…</span></div>
+                <div className="empty-state small-empty"><span>Loading member recordsâ€¦</span></div>
               )}
 
               {!entityMembersLoading && (
@@ -3379,7 +3328,7 @@ const loadLive = async () => {
                     <tbody>
                       {entityMembers.map(mem => (
                         <tr key={mem.record_id}>
-                          <td><b>{mem.record_id}</b></td>
+                          <td><b className="mono-id">{mem.record_id}</b></td>
                           <td>{[mem.first_name, mem.last_name].filter(Boolean).join(' ') || 'Tidak ada'}</td>
                           <td>{mem.email || 'Tidak ada'}</td>
                           <td>{mem.phone_number || 'Tidak ada'}</td>
@@ -3463,14 +3412,14 @@ const loadLive = async () => {
             { key: "started", label: "Started" },
             { key: "completed", label: "Completed" },
             { key: "duration", label: "Duration" },
-            { key: "match_count", label: "MATCH", render: (row) => row.match_count != null ? String(row.match_count) : '—' },
-            { key: "review_count", label: "REVIEW (run)", render: (row) => row.review_count != null ? String(row.review_count) : '—' },
-            { key: "non_match_count", label: "NON_MATCH", render: (row) => row.non_match_count != null ? String(row.non_match_count) : '—' },
-            { key: "decision_counts_source", label: "Counts Source", render: (row) => row.decision_counts_source || '—' },
-            { key: "model_version", label: "Model", render: (row) => row.model_version || '—' },
+            { key: "match_count", label: "MATCH", render: (row) => row.match_count != null ? String(row.match_count) : 'â€”' },
+            { key: "review_count", label: "REVIEW (run)", render: (row) => row.review_count != null ? String(row.review_count) : 'â€”' },
+            { key: "non_match_count", label: "NON_MATCH", render: (row) => row.non_match_count != null ? String(row.non_match_count) : 'â€”' },
+            { key: "decision_counts_source", label: "Counts Source", render: (row) => row.decision_counts_source || 'â€”' },
+            { key: "model_version", label: "Model", render: (row) => row.model_version || 'â€”' },
           ]}
           rows={runs}
-          empty={runRegistryError || (runRegistryLoading ? 'Loading run history…' : 'No run history available from backend')}
+          empty={runRegistryError || (runRegistryLoading ? 'Loading run historyâ€¦' : 'No run history available from backend')}
         />
         <div className="table-footer">
           <span>{runs.length} of {runRegistryTotal} runs</span>
@@ -3478,7 +3427,7 @@ const loadLive = async () => {
             disabled={runRegistryLoading || runs.length >= runRegistryTotal}
             onClick={() => loadRuns(runRegistryPage + 1, true)}
           >
-            {runRegistryLoading ? 'Loading…' : 'Load more'}
+            {runRegistryLoading ? 'Loadingâ€¦' : 'Load more'}
           </button>
         </div>
       </Card>
@@ -3542,7 +3491,7 @@ const loadLive = async () => {
           }}>{retrainStatus === 'running' ? 'Running...' : 'Retrain'}</Button>
         </>}
       />
-      {activeVersion && <div className="info-banner"><BrainCircuit size={18}/><div style={{flex: 1}}><b>Active model</b><p>Version <code>{activeVersion}</code> · match threshold <b>{modelInfo.threshold_match}</b> · review threshold <b>{modelInfo.threshold_review}</b></p></div>
+      {activeVersion && <div className="info-banner"><BrainCircuit size={18}/><div style={{flex: 1}}><b>Active model</b><p>Version <code>{activeVersion}</code> Â· match threshold <b>{modelInfo.threshold_match}</b> Â· review threshold <b>{modelInfo.threshold_review}</b></p></div>
         <button className="button secondary" onClick={() => { if (!thresholdEditing) { setThresholdMatch(modelInfo.threshold_match); setThresholdReview(modelInfo.threshold_review) } setThresholdEditing(v => !v) }}>{thresholdEditing ? 'Batal' : 'Atur threshold'}</button>
       </div>}
       {thresholdEditing && (
@@ -3645,7 +3594,7 @@ const loadLive = async () => {
               }}
               disabled={thresholdSaving}
             >
-              {thresholdSaving ? 'Menyimpan…' : 'Simpan'}
+              {thresholdSaving ? 'Menyimpanâ€¦' : 'Simpan'}
             </button>
           </div>
         </div>
@@ -3688,7 +3637,7 @@ const loadLive = async () => {
                   render: (version) =>
                     version.created_at
                       ? new Date(version.created_at).toLocaleString("id-ID")
-                      : "—",
+                      : "â€”",
                 },
                 {
                   key: "scope",
@@ -3731,7 +3680,7 @@ const loadLive = async () => {
             />
           </Card>
           {totalPages > 1 && <div className="table-footer">
-            <span>Page {page} of {totalPages} · {modelVersions.length} versions</span>
+            <span>Page {page} of {totalPages} Â· {modelVersions.length} versions</span>
             <div>
               <button disabled={page <= 1} onClick={() => setModelPage(page - 1)}><ChevronLeft size={14}/></button>
               {Array.from({ length: totalPages }, (_, i) => i + 1).map(p => <button key={p} className={p === page ? 'current' : ''} onClick={() => setModelPage(p)}>{p}</button>)}
@@ -3792,7 +3741,7 @@ const loadLive = async () => {
         </Card>
         <Card className="quality-card">
           <div className="card-header"><div><h3>Prediction decisions</h3><p>Live Splink output counts, not quality scores</p></div></div>
-          {total ? <div className="quality-rows">{counts.map(([label, count, color]) => <div key={label}><div><span>{label}</span><b>{count.toLocaleString()} · {((count / total) * 100).toFixed(1)}%</b></div><div className="quality-track"><i className={color} style={{width:`${(count / total) * 100}%`}}/></div></div>)}</div> : <div className="empty-state small-empty"><SearchX size={20}/><b>Prediction data unavailable</b><span>Connect to FastAPI to view current decision counts.</span></div>}
+          {total ? <div className="quality-rows">{counts.map(([label, count, color]) => <div key={label}><div><span>{label}</span><b>{count.toLocaleString()} Â· {((count / total) * 100).toFixed(1)}%</b></div><div className="quality-track"><i className={color} style={{width:`${(count / total) * 100}%`}}/></div></div>)}</div> : <div className="empty-state small-empty"><SearchX size={20}/><b>Prediction data unavailable</b><span>Connect to FastAPI to view current decision counts.</span></div>}
         </Card>
         <Card className="evaluation-breakdown"><div className="card-header"><div><h3>Evaluation checklist</h3><p>Evidence required before trusting model metrics</p></div></div><div className="checklist-item"><CheckCircle2 size={16}/><div><b>Gold labels separated from silver labels</b><small>Use human-reviewed labels as the trusted evaluation reference.</small></div><StatusPill value="Required"/></div><div className="checklist-item"><AlertTriangle size={16}/><div><b>Disputed identity cases documented</b><small>Record known conflicts and adjudication decisions.</small></div><StatusPill value="Review"/></div><div className="checklist-item"><CircleDot size={16}/><div><b>Threshold documented</b><small>Evaluasi trend tersedia dari /api/evaluation saat evaluasi berhasil.</small></div><StatusPill value={evaluated ? 'Tersedia' : 'Planned'}/></div></Card>
       </div>
@@ -3816,7 +3765,7 @@ const loadLive = async () => {
                   <h3>Supabase PostgreSQL</h3>
                   <StatusPill value={databaseStatus?.status === "connected" ? "Connected" : "Unavailable"} />
                 </div>
-                <p>Schema public · read-only API inspection</p>
+                <p>Schema public Â· read-only API inspection</p>
                 <small>{databaseStatus?.status === "connected" ? `${databaseStatus.table_count} tables available` : "Database status unavailable"}</small>
               </div>
               <Button
@@ -3896,13 +3845,13 @@ const loadLive = async () => {
                         onClick={() => importDatabaseTable(table)}
                       >
                         <CloudUpload size={13} />
-                        {databaseIngestingTable === table ? 'Importing…' : 'Import dataset'}
+                        {databaseIngestingTable === table ? 'Importingâ€¦' : 'Import dataset'}
                       </button>
                     )}
                   </div>
                   {databaseColumnPreview?.table === table && (
                     <div className="schema-column-preview" role="status">
-                      {databaseColumnPreview.loading ? 'Loading columns…' : databaseColumnPreview.error
+                      {databaseColumnPreview.loading ? 'Loading columnsâ€¦' : databaseColumnPreview.error
                         ? databaseColumnPreview.error
                         : databaseColumnPreview.columns.length
                           ? databaseColumnPreview.columns.map(column => (
@@ -3922,7 +3871,7 @@ const loadLive = async () => {
                 <p>Tabel Supabase PostgreSQL</p>
               </div>
               <div style={{display:'flex',alignItems:'center',gap:'8px'}}>
-                <StatusPill value={supabaseStatus?.status === 'connected' ? 'Connected' : supabaseStatus ? 'Unavailable' : 'Loading…'} />
+                <StatusPill value={supabaseStatus?.status === 'connected' ? 'Connected' : supabaseStatus ? 'Unavailable' : 'Loadingâ€¦'} />
                 <Button
                   icon={RefreshCw}
                   disabled={supabaseRefreshing}
@@ -3946,7 +3895,7 @@ const loadLive = async () => {
                     }
                   }}
                 >
-                  {supabaseRefreshing ? 'Refreshing…' : 'Refresh'}
+                  {supabaseRefreshing ? 'Refreshingâ€¦' : 'Refresh'}
                 </Button>
               </div>
             </div>
@@ -3989,7 +3938,7 @@ const loadLive = async () => {
                           onClick={() => importSupabaseTable(table)}
                         >
                           <CloudUpload size={13} />
-                          {supabaseIngestingTable === table ? 'Importing…' : 'Use for processing'}
+                          {supabaseIngestingTable === table ? 'Importingâ€¦' : 'Use for processing'}
                         </button>
                       )}
                       {['master_customer_current', 'entity_map', 'entity_membership', 'entity_conflict', 'dedup_outputs', 'review_queue_records'].includes(table) && (
@@ -3999,7 +3948,7 @@ const loadLive = async () => {
 
                     {supabaseColumnPreview?.table === table && (
                       <div className="schema-column-preview" role="status">
-                        {supabaseColumnPreview.loading ? 'Loading columns from Supabase…' : supabaseColumnPreview.error
+                        {supabaseColumnPreview.loading ? 'Loading columns from Supabaseâ€¦' : supabaseColumnPreview.error
                           ? supabaseColumnPreview.error
                           : supabaseColumnPreview.columns.length
                             ? supabaseColumnPreview.columns.map(column => (
@@ -4016,7 +3965,7 @@ const loadLive = async () => {
                       <div className="schema-data-preview" role="region" aria-label={`Preview data ${table}`}>
                         <div className="data-preview-header">
                           <b>Preview data (read-only, max 15 baris)</b>
-                          {supabaseDataPreview.loading && <span>Loading data…</span>}
+                          {supabaseDataPreview.loading && <span>Loading dataâ€¦</span>}
                         </div>
                         {supabaseDataPreview.error && (
                           <div className="preview-error">{supabaseDataPreview.error}</div>
@@ -4077,7 +4026,7 @@ const loadLive = async () => {
             disabled={settingsLoading || settingsSaving}
             onClick={saveWorkspaceSettings}
           >
-            {settingsSaving ? "Saving…" : "Save changes"}
+            {settingsSaving ? "Savingâ€¦" : "Save changes"}
           </Button>
         }
       />
@@ -4365,7 +4314,7 @@ const loadLive = async () => {
               </select>
             </Field>
             <p className="settings-footnote-inline">
-              Destination management lives in Run history → Output destinations.
+              Destination management lives in Run history â†’ Output destinations.
             </p>
           </Card>
           <div className="settings-footnote">
@@ -4512,7 +4461,7 @@ const loadLive = async () => {
                   onChange={(event) => setGlobalSearch(event.target.value)}
                   placeholder="Search workspace"
                 />
-                <kbd>⌘ K</kbd>
+                <kbd>âŒ˜ K</kbd>
               </div>
               {globalSearch.trim() && (
                 <div className="global-search-results">
@@ -4550,7 +4499,7 @@ const loadLive = async () => {
                     ))
                   ) : (
                     <div className="search-empty">
-                      No workspace results for “{globalSearch}”
+                      No workspace results for â€œ{globalSearch}â€
                     </div>
                   )}
                 </div>
@@ -4603,16 +4552,16 @@ const loadLive = async () => {
         <div className={cx("content-area", `page-${activePage}`)}>
           {renderPage()}
           <footer className="app-footer">
-            <span>© 2026 HyperData</span>
+            <span>Â© 2026 HyperData</span>
             <span className="footer-center">
               <i />{" "}
               {liveState === "live"
                 ? "API connected via /api proxy"
                 : liveState === "offline"
                   ? `Backend unavailable: ${liveError}`
-                  : "Connecting…"}
+                  : "Connectingâ€¦"}
             </span>
-            <span>Platform UI · v1.1</span>
+            <span>Platform UI Â· v1.1</span>
           </footer>
         </div>
       </main>

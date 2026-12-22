@@ -203,6 +203,9 @@ export const dedupApi = {
 
   getJob: (jobId) => apiRequest(`/api/jobs/${encodeURIComponent(jobId)}`),
 
+  getJobResults: (jobId, page = 1, perPage = 50) =>
+    apiRequest(`/api/jobs/${encodeURIComponent(jobId)}/results?page=${page}&per_page=${perPage}`),
+
   downloadUrl: () => target("/api/download"),
 
   uploadBatch: async (file) => {
@@ -212,6 +215,24 @@ export const dedupApi = {
   },
 
   // --- Database endpoints (/api/database/*) ---
+  getDatabaseConnections: () => apiRequest("/api/database/connections"),
+
+  createDatabaseConnection: (payload) =>
+    apiRequest("/api/database/connections", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteDatabaseConnection: (connectionId) =>
+    apiRequest(`/api/database/connections/${encodeURIComponent(connectionId)}`, {
+      method: "DELETE",
+    }),
+
+  testDatabaseConnection: (connectionId) =>
+    apiRequest(`/api/database/connections/${encodeURIComponent(connectionId)}/test`, {
+      method: "POST",
+    }),
+
   getDatabaseStatus: () => apiRequest("/api/database/status"),
 
   getDatabaseTables: () => apiRequest("/api/database/tables"),
@@ -342,6 +363,12 @@ export const dedupApi = {
     apiRequest("/api/supabase/ingest", {
       method: "POST",
       body: JSON.stringify({ table, limit }),
+    }),
+
+  saveOutputs: (records, table = "splink_data.dedup_outputs") =>
+    apiRequest("/api/save-outputs", {
+      method: "POST",
+      body: JSON.stringify({ records, table }),
     }),
 };
 
